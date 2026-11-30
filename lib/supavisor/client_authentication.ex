@@ -169,12 +169,28 @@ defmodule Supavisor.ClientAuthentication do
 
   @doc """
   Invalidates cached secrets for a tenant/user on the local node.
+
+  If the cache isn't available on this node, there is nothing to invalidate, so it
+  logs a warning and returns `:ok`. That happens while the node is booting or
+  shutting down, when it is already reachable over the cluster but the cache is
+  not up yet or is already gone.
   """
   @spec invalidate_local(String.t(), String.t()) :: :ok
   def invalidate_local(tenant_external_id, db_user) do
-    Cachex.del(Supavisor.Cache, {:secrets_for_validation, tenant_external_id, db_user})
-    Cachex.del(Supavisor.Cache, {:secrets_check, tenant_external_id, db_user})
-    :ok
+    [
+      Cachex.del(Supavisor.Cache, {:secrets_for_validation, tenant_external_id, db_user}),
+      Cachex.del(Supavisor.Cache, {:secrets_check, tenant_external_id, db_user})
+    ]
+    |> Enum.find(&match?({:error, _}, &1))
+    |> case do
+      {:error, reason} -> warn_cache_unavailable(tenant_external_id, db_user, reason)
+      nil -> :ok
+    end
+  rescue
+    # Before the cache is started, Cachex raises `ArgumentError` instead of returning
+    # an `{:error, _}` tuple. Cachex's `@spec` for `del/3` only lists `{status, boolean}`,
+    # but it does return `{:error, :no_cache}` when the cache is stopped.
+    ArgumentError -> warn_cache_unavailable(tenant_external_id, db_user, :badarg)
   end
 
   @doc """
@@ -289,5 +305,13 @@ defmodule Supavisor.ClientAuthentication do
   defp should_bypass_cache?(user) do
     bypass_users = Application.get_env(:supavisor, :cache_bypass_users, [])
     user in bypass_users
+  end
+
+  defp warn_cache_unavailable(tenant_external_id, db_user, reason) do
+    Logger.warning(
+      "Client authentication cache not available, skipping local invalidation (#{tenant_external_id}/#{db_user}): #{inspect(reason)}"
+    )
+
+    :ok
   end
 end
