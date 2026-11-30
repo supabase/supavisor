@@ -636,11 +636,13 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         user: "some user",
         client_sock: nil,
-        terminating_error: nil
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: false
       }
 
       # Step 1: Receive error from DB, should prepare to terminate
-      assert {:keep_state_and_data,
+      assert {:keep_state, %{terminating_relayed: false},
               {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
                Db.handle_event(:info, content, :authentication, data)
 
@@ -680,11 +682,13 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         user: "some user",
         client_sock: {:gen_tcp, send},
-        terminating_error: nil
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: false
       }
 
       # Step 1: Receive error from DB, should prepare to terminate
-      assert {:keep_state_and_data,
+      assert {:keep_state, %{terminating_relayed: false},
               {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
                Db.handle_event(:info, content, :authentication, data)
 
@@ -711,6 +715,71 @@ defmodule Supavisor.DbHandlerTest do
       # Step 3: Process finalize_termination cast, should stop
       assert {:stop, :normal} =
                Db.handle_event(:cast, :finalize_termination, :terminating_with_error, new_data)
+    end
+
+    test "marks an error response on a proxy connection as relayed", %{id: id} do
+      bin =
+        Server.error_message("XX000", "(EMAXCONN) max client connections reached, limit: 2")
+        |> IO.iodata_to_binary()
+
+      {_a, b} = sockpair()
+
+      data = %{
+        id: id,
+        mode: :session,
+        client_sock: nil,
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: true
+      }
+
+      assert {:keep_state, %{terminating_relayed: true} = relayed_data,
+              {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
+               Db.handle_event(:info, {:tcp, b, bin}, :authentication, data)
+
+      assert {:next_state, :terminating_with_error, terminating_data} =
+               Db.handle_event(
+                 :internal,
+                 {:terminate_with_error, error, :keep_pool},
+                 :authentication,
+                 relayed_data
+               )
+
+      from = {self(), make_ref()}
+
+      assert {:keep_state_and_data, {:reply, ^from, {:error, %CheckoutError{relayed: true}}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:checkout, nil, self()},
+                 :terminating_with_error,
+                 terminating_data
+               )
+    end
+
+    test "a connection failure on a proxy connection is not relayed", %{id: id} do
+      data = %{id: id, proxy: true, tenant: {:single, "some tenant"}, terminating_relayed: false}
+
+      assert {:keep_state_and_data,
+              {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
+               Db.handle_event(:state_timeout, :authentication_timeout, :authentication, data)
+
+      assert {:next_state, :terminating_with_error, terminating_data} =
+               Db.handle_event(
+                 :internal,
+                 {:terminate_with_error, error, :keep_pool},
+                 :authentication,
+                 Map.merge(data, %{client_sock: nil, terminating_error: nil})
+               )
+
+      from = {self(), make_ref()}
+
+      assert {:keep_state_and_data, {:reply, ^from, {:error, %CheckoutError{relayed: false}}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:checkout, nil, self()},
+                 :terminating_with_error,
+                 terminating_data
+               )
     end
   end
 

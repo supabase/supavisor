@@ -1,6 +1,8 @@
 defmodule Supavisor.Integration.ConnectionRequestClusterTest do
   use Supavisor.DataCase, async: false
 
+  require Supavisor
+
   alias Postgrex, as: P
   alias Supavisor.Support.Cluster
   alias Supavisor.Support.Cluster.PortConfig
@@ -48,7 +50,7 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
   # in the emitting ClientHandler, so its logger metadata says whose request it is, which keeps other
   # tests' leftover connections out of the count. Evaluated as a string because the test module is not
   # loaded on the peer nodes.
-  defp forward_events(nodes, ref) do
+  defp forward_events(nodes, ref, prefix \\ @tenant_prefix) do
     code = """
     :telemetry.attach(
       {:connection_request_cluster_test, ref},
@@ -66,7 +68,7 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
     for node <- nodes do
       :erpc.call(node, Code, :eval_string, [
         code,
-        [pid: self(), ref: ref, prefix: @tenant_prefix]
+        [pid: self(), ref: ref, prefix: prefix]
       ])
     end
   end
@@ -136,5 +138,71 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
         5_000
       )
     end
+  end
+
+  # proxy_pool_tenant allows 2 clients
+  @tag cluster: true
+  test "a limit hit on the pool's node is recorded once when the request is proxied" do
+    db_conf = Application.get_env(:supavisor, Repo)
+    tenant = "proxy_pool_tenant"
+    username = db_conf[:username] <> "." <> tenant
+
+    id =
+      Supavisor.id(
+        type: :single,
+        tenant: tenant,
+        user: db_conf[:username],
+        mode: :transaction,
+        db: db_conf[:database]
+      )
+
+    {:ok, _peer, pool_node} = Cluster.start_node()
+    Node.connect(pool_node)
+
+    ref = make_ref()
+    forward_events([node(), pool_node], ref, tenant)
+    on_exit(fn -> :telemetry.detach({:connection_request_cluster_test, ref}) end)
+
+    pool_port = Application.get_env(:supavisor, :secondary_proxy_port)
+    proxy_port = Application.get_env(:supavisor, :proxy_port_transaction)
+
+    opts = fn port ->
+      [
+        hostname: db_conf[:hostname],
+        port: port,
+        database: db_conf[:database],
+        password: db_conf[:password],
+        username: username,
+        connect_timeout: 5000
+      ]
+    end
+
+    # Fill the pool through its own node, which also places the pool there
+    for i <- 1..2 do
+      start_supervised!(
+        Supervisor.child_spec({SingleConnection, opts.(pool_port)}, id: {:holder, i})
+      )
+    end
+
+    assert node(Supavisor.get_global_sup(id)) == pool_node
+
+    # The client's node is not the pool's node, so the limit is hit on the pool's node
+    task =
+      Task.async(fn ->
+        Process.flag(:trap_exit, true)
+        SingleConnection.connect(opts.(proxy_port))
+      end)
+
+    assert {:error,
+            %Postgrex.Error{
+              postgres: %{message: "(EMAXCONN) max client connections reached, limit: 2"}
+            }} = Task.await(task)
+
+    errors =
+      ref
+      |> collect()
+      |> Enum.filter(fn {_node, meta} -> meta.outcome == :error end)
+
+    assert [{^pool_node, %{code: "EMAXCONN", fault: :user_limit}}] = errors
   end
 end
