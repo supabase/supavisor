@@ -3,6 +3,8 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
 
   require Supavisor
 
+  import Supavisor.Asserts
+
   alias Postgrex, as: P
   alias Supavisor.Support.Cluster
   alias Supavisor.Support.Cluster.PortConfig
@@ -93,26 +95,54 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
 
     test_pid = self()
 
-    conns =
-      for i <- 1..10, port <- ports do
-        id = {:proxy, i, port}
+    start_conn = fn i, port ->
+      id = {:proxy, i, port}
 
-        opts = [
-          hostname: db_conf[:hostname],
-          port: port,
-          database: db_conf[:database],
-          password: db_conf[:password],
-          username: db_conf[:username] <> "." <> "#{@tenant_prefix}#{i}",
-          pool_size: 1,
-          after_connect: fn _ -> send(test_pid, :connected) end
-        ]
+      opts = [
+        hostname: db_conf[:hostname],
+        port: port,
+        database: db_conf[:database],
+        password: db_conf[:password],
+        username: db_conf[:username] <> "." <> "#{@tenant_prefix}#{i}",
+        pool_size: 1,
+        after_connect: fn _ -> send(test_pid, :connected) end
+      ]
 
-        start_supervised!(Supervisor.child_spec({P, opts}, id: id))
+      start_supervised!(Supervisor.child_spec({P, opts}, id: id))
+      id
+    end
+
+    # Start each pool through one node first. Nodes starting the same pool at once conflict, and
+    # syn then stops one of them, which drops that pool's clients.
+    [first_port | other_ports] = ports
+
+    first =
+      for i <- 1..10 do
+        id = start_conn.(i, first_port)
+        assert_receive :connected, 15_000
         id
       end
 
+    for i <- 1..10 do
+      pool_id =
+        Supavisor.id(
+          type: :single,
+          tenant: "#{@tenant_prefix}#{i}",
+          user: db_conf[:username],
+          mode: :transaction,
+          db: db_conf[:database]
+        )
+
+      assert_eventually(20, 100, fn ->
+        Enum.all?(nodes, &is_pid(:erpc.call(&1, Supavisor, :get_global_sup, [pool_id])))
+      end)
+    end
+
+    others = for i <- 1..10, port <- other_ports, do: start_conn.(i, port)
+    conns = first ++ others
+
     try do
-      for _ <- conns, do: assert_receive(:connected, 15_000)
+      for _ <- others, do: assert_receive(:connected, 15_000)
 
       assert length(conns) == 30
 
@@ -184,7 +214,12 @@ defmodule Supavisor.Integration.ConnectionRequestClusterTest do
       )
     end
 
-    assert node(Supavisor.get_global_sup(id)) == pool_node
+    assert_eventually(10, 200, fn ->
+      case Supavisor.get_global_sup(id) do
+        nil -> false
+        sup -> node(sup) == pool_node
+      end
+    end)
 
     # The client's node is not the pool's node, so the limit is hit on the pool's node
     task =
