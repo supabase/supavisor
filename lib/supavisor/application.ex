@@ -103,6 +103,8 @@ defmodule Supavisor.Application do
     Supavisor.Ops.init_boot_id()
     Supavisor.CircuitBreaker.init()
     Supavisor.ConnectBackoff.init()
+    Supavisor.Helpers.load_downstream_tls_options()
+    Supavisor.TLSHandshake.OverloadProtection.load_config()
 
     topologies = Application.get_env(:libcluster, :topologies) || []
 
@@ -141,7 +143,8 @@ defmodule Supavisor.Application do
           PartitionSupervisor,
           child_spec: DynamicSupervisor, strategy: :one_for_one, name: Supavisor.DynamicSupervisor
         },
-        Supavisor.Vault
+        Supavisor.Vault,
+        Supavisor.TLSHandshake
       ] ++
         jwks_children() ++
         [
