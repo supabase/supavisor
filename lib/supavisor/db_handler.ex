@@ -265,6 +265,7 @@ defmodule Supavisor.DbHandler do
       client_sock: nil,
       write_seq: 0,
       terminating_error: nil,
+      terminating_relayed: false,
       manager_ref: nil,
       derived_secrets: nil
     }
@@ -443,7 +444,8 @@ defmodule Supavisor.DbHandler do
 
         Logger.error("DbHandler: Auth error #{inspect(error)}")
 
-        {:keep_state_and_data,
+        # On a proxy connection this is the pool node's own error response
+        {:keep_state, %{data | terminating_relayed: data.proxy},
          {:next_event, :internal, {:terminate_with_error, error, pool_action}}}
 
       # Retrying can't succeed until the upstream secret changes, so stop the pool
@@ -644,7 +646,13 @@ defmodule Supavisor.DbHandler do
 
   def handle_event({:call, from}, {:checkout, _sock, _caller}, :terminating_with_error, data) do
     Logger.debug("DbHandler: checkout call during terminating_with_error, replying with error")
-    error = %Supavisor.Errors.CheckoutError{pid: self(), postgres_error: data.terminating_error}
+
+    error = %CheckoutError{
+      pid: self(),
+      postgres_error: data.terminating_error,
+      relayed: data.terminating_relayed
+    }
+
     {:keep_state_and_data, {:reply, from, {:error, error}}}
   end
 
