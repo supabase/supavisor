@@ -7,6 +7,7 @@ defmodule Supavisor.ClientHandler.ConnectionRequest do
   whether a more specific exit already recorded the outcome.
   """
 
+  alias Supavisor.Errors.CheckoutError
   alias Supavisor.Monitoring.Telem
 
   @key __MODULE__
@@ -23,11 +24,12 @@ defmodule Supavisor.ClientHandler.ConnectionRequest do
   @doc """
   Records a failed request, taking `fault` and `code` from the exception.
 
-  A proxying handler only records errors it classified itself. Its other exits (the pool node's
-  handler already recorded those) are skipped.
+  A proxying handler only records errors it classified itself. Its other exits and the errors
+  relayed from the pool node (the pool node's handler already recorded those) are skipped.
   """
   @spec error(map(), term()) :: :ok
   def error(%{mode: :proxy}, reason) when not is_exception(reason), do: ignore()
+  def error(_data, %CheckoutError{relayed: true}), do: ignore()
   def error(data, exception), do: record(data, :error, exception)
 
   @doc "Marks the process as not being a connection request (HTTP probes, cancel requests)."
