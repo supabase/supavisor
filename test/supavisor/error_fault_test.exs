@@ -20,7 +20,8 @@ defmodule Supavisor.ErrorFaultTest do
             %Errors.SslHandshakeError{reason: :closed},
             %Errors.AuthProtocolError{},
             %Errors.PasswordChangedError{user: "u"},
-            %Errors.JitUnauthorizedError{}
+            %Errors.JitUnauthorizedError{},
+            %Errors.JitNotEnabledError{user: "u"}
           ] do
         assert fault(error) == :user, inspect(error)
       end
