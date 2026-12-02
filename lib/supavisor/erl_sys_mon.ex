@@ -30,6 +30,12 @@ defmodule Supavisor.ErlSysMon do
     {:ok, []}
   end
 
+  def handle_info({:monitor, pid, :busy_dist_port, _port} = msg, state) when is_pid(pid) do
+    Supavisor.PromEx.Plugins.Dist.emit_busy()
+    log_process_info(msg, pid)
+    {:noreply, state}
+  end
+
   def handle_info({:monitor, pid, _type, _meta} = msg, state) when is_pid(pid) do
     log_process_info(msg, pid)
     {:noreply, state}

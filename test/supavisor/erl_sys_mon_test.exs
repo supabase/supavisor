@@ -34,6 +34,28 @@ defmodule Supavisor.ErlSysMonTest do
     Process.exit(pid, :normal)
   end
 
+  test "emits a dist busy event on busy_dist_port" do
+    {:ok, pid} = ErlSysMon.start_link(name: :busy_dist_sys_mon)
+    ref = make_ref()
+    test_pid = self()
+
+    :telemetry.attach(
+      {__MODULE__, ref},
+      [:supavisor, :prom_ex, :dist, :busy],
+      fn _, measurements, _, _ -> send(test_pid, {ref, measurements}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+    capture_log(fn ->
+      send(pid, {:monitor, self(), :busy_dist_port, :some_port})
+      assert_receive {^ref, %{count: 1}}
+    end)
+
+    Process.exit(pid, :normal)
+  end
+
   test "starts with default name when no args provided" do
     pid = Process.whereis(ErlSysMon)
     assert is_pid(pid)
