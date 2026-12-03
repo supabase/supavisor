@@ -183,14 +183,22 @@ defmodule Supavisor.ClientAuthentication do
     ]
     |> Enum.find(&match?({:error, _}, &1))
     |> case do
-      {:error, reason} -> warn_cache_unavailable(tenant_external_id, db_user, reason)
+      {:error, :no_cache} ->
+        warn_cache_unavailable(tenant_external_id, db_user, :no_cache)
+
+      {:error, reason} ->
+        Logger.error(
+          "Client authentication invalidation failure (#{tenant_external_id}/#{db_user}): #{inspect(reason)}"
+        )
+
+        :ok
+
       nil -> :ok
     end
   rescue
     # Before the cache is started, Cachex raises `ArgumentError` instead of returning
-    # an `{:error, _}` tuple. Cachex's `@spec` for `del/3` only lists `{status, boolean}`,
-    # but it does return `{:error, :no_cache}` when the cache is stopped.
-    ArgumentError -> warn_cache_unavailable(tenant_external_id, db_user, :badarg)
+    # an `{:error, _}` tuple.
+    ArgumentError -> warn_cache_unavailable(tenant_external_id, db_user, :not_started)
   end
 
   @doc """

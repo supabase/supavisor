@@ -8,11 +8,11 @@ defmodule Supavisor.ClientAuthenticationTest do
 
   describe "invalidate_local/2" do
     test "returns :ok and logs a warning when the cache is not running" do
+      on_exit(fn -> Supervisor.restart_child(Supavisor.Supervisor, Cachex) end)
+
       assert Process.whereis(Supavisor.Cache) != nil
       :ok = Supervisor.terminate_child(Supavisor.Supervisor, Cachex)
-      assert Process.whereis(Supavisor.Cache) == nil
-
-      on_exit(fn -> Supervisor.restart_child(Supavisor.Supervisor, Cachex) end)
+      refute Process.whereis(Supavisor.Cache)
 
       log =
         capture_log(fn ->
@@ -22,6 +22,7 @@ defmodule Supavisor.ClientAuthenticationTest do
       assert log =~ "[warning]"
       assert log =~ "Client authentication cache not available"
       assert log =~ "some_tenant/some_user"
+      assert log =~ ":no_cache"
     end
 
     test "returns :ok without warning when the cache has no entry for the tenant/user" do
