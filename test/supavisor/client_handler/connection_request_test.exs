@@ -73,6 +73,16 @@ defmodule Supavisor.ClientHandler.ConnectionRequestTest do
     end
   end
 
+  describe "a checkout error from the proxy node itself" do
+    test "is recorded as our failure", %{ref: ref, data: data} do
+      error = %Errors.CheckoutError{postgres_error: %{"C" => "08006"}, relayed: false}
+
+      ConnectionRequest.error(data, error)
+
+      assert_receive {^ref, _, %{outcome: :error, code: "ECHECKOUTFAILED", fault: :supavisor}}
+    end
+  end
+
   describe "a proxying handler" do
     setup %{data: data}, do: %{data: %{data | mode: :proxy}}
 
@@ -93,6 +103,15 @@ defmodule Supavisor.ClientHandler.ConnectionRequestTest do
 
       assert_receive {^ref, _,
                       %{outcome: :error, code: "EMAXCONN", fault: :user_limit, mode: :proxy}}
+    end
+
+    test "does not record a checkout error relayed from the pool node", %{ref: ref, data: data} do
+      error = %Errors.CheckoutError{postgres_error: %{"C" => "XX000"}, relayed: true}
+
+      ConnectionRequest.error(data, error)
+
+      refute_receive {^ref, _, _}, 50
+      refute ConnectionRequest.pending?()
     end
 
     test "the process exit after the pool node failed it adds nothing", %{ref: ref, data: data} do
