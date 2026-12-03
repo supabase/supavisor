@@ -56,6 +56,24 @@ defmodule Supavisor.Errors.AuthQueryError do
     do: "auth_query secret check timed out"
 
   @impl Supavisor.Error
+  def fault(%{reason: :query_failed, details: %Postgrex.Error{}}), do: :user
+
+  def fault(%{reason: reason})
+      when reason in [
+             :no_auth_query,
+             :user_not_found,
+             :wrong_format,
+             :unsupported_secret_format,
+             :parse_error,
+             :md5_not_supported,
+             :too_many_iterations,
+             :too_few_iterations
+           ],
+      do: :user
+
+  def fault(_), do: :supavisor
+
+  @impl Supavisor.Error
   def response_delay(_), do: Supavisor.Error.long_response_delay()
 
   defp humanize(%DBConnection.ConnectionError{reason: :queue_timeout}),
