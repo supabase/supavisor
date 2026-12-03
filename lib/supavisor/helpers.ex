@@ -1,6 +1,9 @@
 defmodule Supavisor.Helpers do
   @moduledoc false
   require Logger
+  require Record
+
+  Record.defrecordp(:sslsocket, Record.extract(:sslsocket, from_lib: "ssl/src/ssl_api.hrl"))
 
   @max_scram_iterations 32_768
 
@@ -472,10 +475,13 @@ defmodule Supavisor.Helpers do
 
   @spec peer_ip(:gen_tcp.socket()) :: String.t()
   def peer_ip(socket) do
-    peername_fn =
-      if match?({:sslsocket, _, _}, socket), do: &:ssl.peername/1, else: &:inet.peername/1
+    peername =
+      case socket do
+        sslsocket() -> :ssl.peername(socket)
+        _ -> :inet.peername(socket)
+      end
 
-    case peername_fn.(socket) do
+    case peername do
       {:ok, {ip, _port}} -> List.to_string(:inet.ntoa(ip))
       _ -> "undefined"
     end
