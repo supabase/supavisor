@@ -73,18 +73,27 @@ defmodule Supavisor.MetricsCleaner do
     {_, {tags_tid, metric_tids, reverse_tags_tid, cache_tid}} =
       Peep.Persistent.storage(Supavisor.Monitoring.PromEx.Metrics)
 
-    # Phase 1: Sweep — delete everything for tags_ids marked in the previous cycle.
-    # By now, tags_tid entries were removed 1 cycle ago, so no new writes can use these ids.
-    sweep_count = sweep(pending, metric_tids, reverse_tags_tid, cache_tid)
+    # Phase 1: Sweep — delete everything for tags_ids marked in the previous
+    # cycle whose tenant is still down.
+    sweep_count = sweep(pending, tags_tid, metric_tids, reverse_tags_tid, cache_tid)
 
-    # Phase 2: Mark — find orphaned tags_ids and remove them from tags_tid
-    # to prevent new writes from reusing them. They'll be swept next cycle.
-    new_pending = mark(metric_tids, tags_tid, reverse_tags_tid)
+    # Phase 2: Mark — find orphaned tags_ids. They'll be swept next cycle
+    # unless their tenant is back by then.
+    new_pending = mark(metric_tids, reverse_tags_tid)
 
     {sweep_count, new_pending}
   end
 
-  defp sweep(pending, metric_tids, reverse_tags_tid, cache_tid) do
+  defp sweep(pending, tags_tid, metric_tids, reverse_tags_tid, cache_tid) do
+    # A tenant that came back since it was marked keeps its ids. The check and
+    # the removal are done one id at a time, so that a tenant coming back has
+    # as little time as possible to write to an id that is about to be deleted.
+    pending =
+      MapSet.filter(pending, fn tags_id ->
+        orphaned?(tags_id, reverse_tags_tid) and
+          stop_writes_and_exports(tags_id, tags_tid, reverse_tags_tid, cache_tid)
+      end)
+
     if MapSet.size(pending) == 0 do
       0
     else
@@ -102,6 +111,19 @@ defmodule Supavisor.MetricsCleaner do
     end
   end
 
+  # Deleting an id's rows takes a while. Once the id is out of tags_tid, a
+  # write for the same tags gets a new id, and a scrape would show the old and
+  # the new id as two series with the same labels. To prevent that, the old id
+  # is flagged as :deleted in cache_tid first, which makes the exporter skip it.
+  defp stop_writes_and_exports(tags_id, tags_tid, reverse_tags_tid, cache_tid) do
+    with {:ok, tags} <- resolve_tags(reverse_tags_tid, tags_id) do
+      :ets.insert(cache_tid, {tags_id, :deleted})
+      :ets.delete_object(tags_tid, {tags, tags_id})
+    end
+
+    true
+  end
+
   defp sweep_metric_table(tid, pending) do
     :ets.foldl(
       fn {{_metric_id, tags_id} = key, _val}, acc ->
@@ -117,7 +139,7 @@ defmodule Supavisor.MetricsCleaner do
     )
   end
 
-  defp mark(metric_tids, tags_tid, reverse_tags_tid) do
+  defp mark(metric_tids, reverse_tags_tid) do
     all_tags_ids =
       metric_tids
       |> Tuple.to_list()
@@ -131,31 +153,44 @@ defmodule Supavisor.MetricsCleaner do
         )
       end)
 
-    orphaned =
-      Enum.reduce(all_tags_ids, MapSet.new(), fn tags_id, acc ->
-        case resolve_tags(reverse_tags_tid, tags_id) do
-          {:ok, tags} ->
-            if tags[:tenant] && tenant_down?(tags) do
-              MapSet.put(acc, tags_id)
-            else
-              acc
-            end
+    orphaned = MapSet.filter(all_tags_ids, &orphaned?(&1, reverse_tags_tid))
 
-          {:error, :not_found} ->
-            MapSet.put(acc, tags_id)
-        end
-      end)
-
-    # Delete from tags_tid to prevent new writes from reusing these ids.
-    # reverse_tags_tid is left intact so exports still work until sweep.
-    Enum.each(orphaned, fn tags_id ->
-      case resolve_tags(reverse_tags_tid, tags_id) do
-        {:ok, tags} -> :ets.delete(tags_tid, tags)
-        {:error, _} -> :ok
-      end
-    end)
+    # Marked ids stay in tags_tid: a tenant that comes back before the sweep
+    # keeps writing to the same id.
+    gauge_ids = gauge_metric_ids()
+    Enum.each(orphaned, &delete_gauges(metric_tids, gauge_ids, &1))
 
     orphaned
+  end
+
+  # Ids with no reverse mapping are leftovers of a write that raced a sweep.
+  defp orphaned?(tags_id, reverse_tags_tid) do
+    case resolve_tags(reverse_tags_tid, tags_id) do
+      {:ok, tags} -> tags[:tenant] != nil and tenant_down?(tags)
+      {:error, :not_found} -> true
+    end
+  end
+
+  # A marked id stays exported until the sweep so that the last counts of a pool
+  # that stopped are not lost. Its gauges are dropped right away instead: nothing
+  # sets them to zero when the pool stops, so they would stay at the last reading.
+  defp delete_gauges(metric_tids, gauge_ids, tags_id) do
+    for tid <- Tuple.to_list(metric_tids), gauge_id <- gauge_ids do
+      :ets.delete(tid, {gauge_id, tags_id})
+    end
+
+    :ok
+  end
+
+  # Only tenant-tagged ids are marked, so only tenant-tagged gauges matter.
+  defp gauge_metric_ids do
+    persistent = Peep.Persistent.fetch(Supavisor.Monitoring.PromEx.Metrics)
+
+    for {id, %Telemetry.Metrics.LastValue{tags: tags, reporter_options: opts}} <-
+          Peep.Persistent.ids_to_metrics(persistent),
+        :tenant in tags,
+        to_string(opts[:prometheus_type] || "gauge") == "gauge",
+        do: id
   end
 
   defp resolve_tags(reverse_tags_tid, tags_id) do

@@ -38,7 +38,7 @@ defmodule Supavisor.MetricsCleanerTest do
 
     assert IO.iodata_to_binary(metrics) =~ ~r/non-existent/
 
-    # First clean marks orphans (removes from tags_tid), second clean sweeps them
+    # First clean marks orphans, second clean sweeps them
     @subject.clean()
     assert_receive {:metrics, _}
     @subject.clean()
@@ -75,6 +75,85 @@ defmodule Supavisor.MetricsCleanerTest do
     metrics = Supavisor.Monitoring.PromEx.get_metrics()
 
     refute IO.iodata_to_binary(metrics) =~ ~r/non-existent/
+  end
+
+  test "a tenant that comes back before the sweep keeps its series" do
+    id =
+      Supavisor.id(
+        type: :single,
+        tenant: "marked-then-back",
+        user: "foo",
+        mode: :transaction,
+        db: "bar"
+      )
+
+    series = fn ->
+      Supavisor.Monitoring.PromEx.get_metrics()
+      |> IO.iodata_to_binary()
+      |> String.split("\n")
+      |> Enum.filter(&(&1 =~ ~r/^supavisor_db_handler_stopped_count\{.*marked-then-back/))
+    end
+
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    assert [line] = series.()
+    assert line =~ ~r/ 2$/
+
+    # Marked: still exported until swept
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert [^line] = series.()
+
+    # The tenant comes back before the sweep: same series, counting on
+    :ok = :syn.register(:tenants, id, self())
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    assert [line] = series.()
+    assert line =~ ~r/ 3$/
+
+    # The sweep leaves it alone
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert [^line] = series.()
+
+    # Down for two cycles: swept
+    :ok = :syn.unregister(:tenants, id)
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert [^line] = series.()
+
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert series.() == []
+  end
+
+  test "gauges of a marked tenant are dropped at once, counters at the sweep" do
+    id =
+      Supavisor.id(
+        type: :single,
+        tenant: "marked-gauges",
+        user: "foo",
+        mode: :transaction,
+        db: "bar"
+      )
+
+    lines = fn ->
+      Supavisor.Monitoring.PromEx.get_metrics()
+      |> IO.iodata_to_binary()
+      |> String.split("\n")
+      |> Enum.filter(&(&1 =~ "marked-gauges"))
+    end
+
+    :ok = Metrics.emit_pool_telemetry({id, 3, 1})
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+
+    assert Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_pool_connections_idle\{/))
+    assert Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_db_handler_stopped_count\{/))
+
+    @subject.clean()
+    assert_receive {:metrics, _}
+
+    refute Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_pool_connections/))
+    assert Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_db_handler_stopped_count\{/))
   end
 
   test "metrics with no reverse tag mapping are cleaned up" do
@@ -147,12 +226,12 @@ defmodule Supavisor.MetricsCleanerTest do
     assert :ets.lookup(reverse_tags_tid, tags_id) != []
     assert :ets.lookup(cache_tid, tags_id) != []
 
-    # First clean marks (deletes from tags_tid), second clean sweeps the rest
+    # First clean marks, second clean sweeps
     @subject.clean()
     assert_receive {:metrics, _}
 
-    # After mark: tags_tid is cleaned, but reverse_tags and cache remain
-    assert :ets.lookup(tags_tid, tags_map) == []
+    # After mark: nothing is removed yet
+    assert :ets.lookup(tags_tid, tags_map) != []
     assert :ets.lookup(reverse_tags_tid, tags_id) != []
     assert :ets.lookup(cache_tid, tags_id) != []
 
