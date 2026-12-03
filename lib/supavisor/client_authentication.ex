@@ -193,7 +193,8 @@ defmodule Supavisor.ClientAuthentication do
 
         :ok
 
-      nil -> :ok
+      nil ->
+        :ok
     end
   rescue
     # Before the cache is started, Cachex raises `ArgumentError` instead of returning
