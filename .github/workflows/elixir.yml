@@ -130,7 +130,7 @@ jobs:
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
-        run: mix compile
+        run: mix compile --warnings-as-errors
       - name: Start epmd
         run: epmd -daemon
       - name: Run tests
