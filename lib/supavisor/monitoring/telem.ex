@@ -110,14 +110,10 @@ defmodule Supavisor.Monitoring.Telem do
         %{
           version: info.protocol,
           cipher_suite: List.to_string(:ssl.suite_to_str(info.selected_cipher_suite)),
-          group: tls_group(info)
+          group: info.group
         }
       )
     end
-
-    defp tls_group(%{selected_group: group}), do: group
-    defp tls_group(%{ecc: {:named_curve, curve}}), do: curve
-    defp tls_group(_), do: :none
   end
 
   @spec client_connection_request(integer(), :ok | :error, map()) :: :ok | nil

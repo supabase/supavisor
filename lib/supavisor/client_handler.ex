@@ -191,7 +191,7 @@ defmodule Supavisor.ClientHandler do
         socket = {:ssl, ssl_sock}
         Telem.client_tls_handshake(tls_info)
         :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
-        Logger.metadata(tls: true)
+        Logger.metadata(tls: true, tls_group: tls_info.group)
         {:keep_state, %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}}
       else
         {:error, %ClientSocketClosedError{} = exception} ->

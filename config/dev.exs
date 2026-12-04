@@ -78,6 +78,7 @@ config :logger, :console,
     :proxy,
     :db_host,
     :tls,
+    :tls_group,
     :proxy
   ]
 

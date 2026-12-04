@@ -21,15 +21,33 @@ defmodule Supavisor.HandlerHelpers do
   @doc """
   What a client handler reads from a finished TLS handshake, in one call: ssl builds its full
   connection information, session and options included, whichever items are asked for.
+
+  `:group` is the key exchange group: the selected group on TLS 1.3, the named curve on
+  TLS 1.2 ECDHE, and `:none` otherwise.
   """
   @spec tls_info(:ssl.sslsocket()) :: {:ok, map()} | {:error, term()}
   def tls_info(sock) do
     items = [:protocol, :selected_cipher_suite, :selected_group, :ecc, :sni_hostname]
 
     with {:ok, info} <- :ssl.connection_information(sock, items) do
-      {:ok, info |> Map.new() |> Map.update(:sni_hostname, nil, &List.to_string/1)}
+      info = Map.new(info)
+
+      {:ok,
+       %{
+         protocol: info.protocol,
+         selected_cipher_suite: info.selected_cipher_suite,
+         group: tls_group(info),
+         sni_hostname: info |> Map.get(:sni_hostname) |> sni_to_string()
+       }}
     end
   end
+
+  defp tls_group(%{selected_group: group}), do: group
+  defp tls_group(%{ecc: {:named_curve, curve}}), do: curve
+  defp tls_group(_), do: :none
+
+  defp sni_to_string(nil), do: nil
+  defp sni_to_string(sni), do: List.to_string(sni)
 
   @spec parse_user_info(map) ::
           {:cluster | :single, {String.t() | nil, String.t(), String.t() | nil}}
