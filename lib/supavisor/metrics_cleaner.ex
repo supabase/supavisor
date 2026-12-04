@@ -111,10 +111,16 @@ defmodule Supavisor.MetricsCleaner do
     # the removal are done one id at a time, so that a tenant coming back has
     # as little time as possible to write to an id that is about to be deleted.
     pending =
-      MapSet.filter(pending, fn tags_id ->
-        orphaned?(tags_id, reverse_tags_tid) and
+      pending
+      |> Enum.reduce([], fn tags_id, acc ->
+        if orphaned?(tags_id, reverse_tags_tid) do
           stop_writes_and_exports(tags_id, tags_tid, reverse_tags_tid, cache_tid)
+          [tags_id | acc]
+        else
+          acc
+        end
       end)
+      |> MapSet.new()
 
     if MapSet.size(pending) == 0 do
       0
@@ -142,8 +148,6 @@ defmodule Supavisor.MetricsCleaner do
       :ets.insert(cache_tid, {tags_id, :deleted})
       :ets.delete_object(tags_tid, {tags, tags_id})
     end
-
-    true
   end
 
   defp sweep_metric_table(tid, pending) do
