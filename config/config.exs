@@ -44,7 +44,8 @@ metadata = [
   :local,
   :proxy,
   :db_host,
-  :tls
+  :tls,
+  :tls_group
 ]
 
 # Configures Elixir's Logger
