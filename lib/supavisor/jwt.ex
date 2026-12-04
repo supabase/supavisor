@@ -56,10 +56,7 @@ defmodule Supavisor.Jwt do
   def authorize_conn(token, secret) do
     case authorize(token, secret) do
       {:ok, claims} ->
-        required = MapSet.new(["role", "exp"])
-        claims_keys = Map.keys(claims) |> MapSet.new()
-
-        if MapSet.subset?(required, claims_keys) do
+        if Map.has_key?(claims, "role") and Map.has_key?(claims, "exp") do
           {:ok, claims}
         else
           {:error, "Fields `role` and `exp` are required in JWT"}
