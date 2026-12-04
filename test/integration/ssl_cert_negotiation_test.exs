@@ -169,7 +169,7 @@ defmodule Supavisor.Integration.SSLCertNegotiationTest do
         ssl_upgrade(
           versions: [:"tlsv1.3"],
           ciphers: [%{key_exchange: :any, cipher: :aes_128_gcm, mac: :aead, prf: :sha256}],
-          supported_groups: [:x25519mlkem768],
+          supported_groups: [:x25519],
           verify: :verify_none
         )
 
@@ -177,7 +177,7 @@ defmodule Supavisor.Integration.SSLCertNegotiationTest do
                       %{
                         version: :"tlsv1.3",
                         cipher_suite: "TLS_AES_128_GCM_SHA256",
-                        group: :x25519mlkem768
+                        group: :x25519
                       }}
     end
 

@@ -258,6 +258,7 @@ defmodule Supavisor.ClientHandlerTest do
         id: nil,
         local: false,
         ssl: false,
+        sni_hostname: nil,
         peer_ip: "127.0.0.1",
         mode: :transaction,
         app_name: nil,
