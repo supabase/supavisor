@@ -126,6 +126,45 @@ defmodule Supavisor.MetricsCleanerTest do
     assert series.() == []
   end
 
+  test "a tenant that came back and stopped again is swept a cycle later" do
+    id =
+      Supavisor.id(
+        type: :single,
+        tenant: "back-then-down",
+        user: "foo",
+        mode: :transaction,
+        db: "bar"
+      )
+
+    series = fn ->
+      Supavisor.Monitoring.PromEx.get_metrics()
+      |> IO.iodata_to_binary()
+      |> String.split("\n")
+      |> Enum.filter(&(&1 =~ ~r/^supavisor_db_handler_stopped_count\{.*back-then-down/))
+    end
+
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+
+    # Marked
+    @subject.clean()
+    assert_receive {:metrics, _}
+
+    # Comes back, writes, and is down again before the sweep
+    :ok = :syn.register(:tenants, id, self())
+    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = :syn.unregister(:tenants, id)
+
+    # Not swept: what it wrote may not have been exported yet
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert [line] = series.()
+    assert line =~ ~r/ 2$/
+
+    @subject.clean()
+    assert_receive {:metrics, _}
+    assert series.() == []
+  end
+
   test "gauges of a marked tenant are dropped at once, counters at the sweep" do
     id =
       Supavisor.id(

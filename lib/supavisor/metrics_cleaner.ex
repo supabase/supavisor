@@ -16,6 +16,16 @@ defmodule Supavisor.MetricsCleaner do
     GenServer.cast(@name, :clean)
   end
 
+  @doc """
+  Unmarks the metrics of a pool that started. If the pool is down again by the
+  next cycle they are marked again instead of swept, so that what the pool wrote
+  in between is exported before it is deleted.
+  """
+  @spec pool_started(Supavisor.id()) :: :ok
+  def pool_started(id) do
+    GenServer.cast(@name, {:pool_started, id})
+  end
+
   def init(_args) do
     Logger.info("Starting MetricsCleaner")
 
@@ -26,7 +36,7 @@ defmodule Supavisor.MetricsCleaner do
       []
     )
 
-    {:ok, %{check_ref: check(), pending: MapSet.new()}}
+    {:ok, %{check_ref: check(), pending: %{}}}
   end
 
   @doc false
@@ -58,6 +68,13 @@ defmodule Supavisor.MetricsCleaner do
     {:noreply, state, {:continue, :clean}}
   end
 
+  def handle_cast({:pool_started, id}, state) do
+    # pending keys are built from tags, which don't carry upstream_tls
+    pool = Supavisor.id(id, upstream_tls: false)
+
+    {:noreply, %{state | pending: Map.delete(state.pending, pool)}}
+  end
+
   def handle_info(:check, state) do
     {:noreply, state, {:continue, :clean}}
   end
@@ -73,13 +90,18 @@ defmodule Supavisor.MetricsCleaner do
     {_, {tags_tid, metric_tids, reverse_tags_tid, cache_tid}} =
       Peep.Persistent.storage(Supavisor.Monitoring.PromEx.Metrics)
 
+    pending = pending |> Map.values() |> Enum.concat() |> MapSet.new()
+
     # Phase 1: Sweep — delete everything for tags_ids marked in the previous
     # cycle whose tenant is still down.
     sweep_count = sweep(pending, tags_tid, metric_tids, reverse_tags_tid, cache_tid)
 
     # Phase 2: Mark — find orphaned tags_ids. They'll be swept next cycle
-    # unless their tenant is back by then.
-    new_pending = mark(metric_tids, reverse_tags_tid)
+    # unless their pool starts before then.
+    new_pending =
+      metric_tids
+      |> mark(reverse_tags_tid)
+      |> Enum.group_by(&pool(&1, reverse_tags_tid))
 
     {sweep_count, new_pending}
   end
@@ -200,7 +222,17 @@ defmodule Supavisor.MetricsCleaner do
     end
   end
 
-  defp tenant_down?(%{
+  # The pool that writes metrics with these tags, or nil if the tags do not
+  # name one. Tags do not say whether the pool uses TLS upstream, so the id is
+  # always built without it.
+  defp pool(tags_id, reverse_tags_tid) do
+    case resolve_tags(reverse_tags_tid, tags_id) do
+      {:ok, tags} -> pool(tags)
+      {:error, :not_found} -> nil
+    end
+  end
+
+  defp pool(%{
          type: type,
          mode: mode,
          user: user,
@@ -208,20 +240,24 @@ defmodule Supavisor.MetricsCleaner do
          db_name: db,
          search_path: search_path
        }) do
-    ids =
-      for tls <- [false, true] do
-        Supavisor.id(
-          type: type,
-          tenant: tenant,
-          user: user,
-          mode: mode,
-          db: db,
-          search_path: search_path,
-          upstream_tls: tls
-        )
-      end
+    Supavisor.id(
+      type: type,
+      tenant: tenant,
+      user: user,
+      mode: mode,
+      db: db,
+      search_path: search_path,
+      upstream_tls: false
+    )
+  end
 
-    Enum.all?(ids, fn id -> :ets.lookup(@tenant_registry_table, id) == [] end)
+  defp pool(_tags), do: nil
+
+  defp tenant_down?(%{type: _, mode: _, user: _, tenant: _, db_name: _, search_path: _} = tags) do
+    pool = pool(tags)
+    tls_pool = Supavisor.id(pool, upstream_tls: true)
+
+    not registered?(pool) and not registered?(tls_pool)
   end
 
   defp tenant_down?(%{tenant: tenant}) do
@@ -229,4 +265,6 @@ defmodule Supavisor.MetricsCleaner do
   end
 
   defp tenant_down?(_), do: false
+
+  defp registered?(pool), do: :ets.member(@tenant_registry_table, pool)
 end
