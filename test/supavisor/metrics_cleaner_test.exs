@@ -2,6 +2,8 @@ defmodule Supavisor.MetricsCleanerTest do
   use ExUnit.Case, async: false
 
   require Supavisor
+  alias Supavisor.Monitoring.PromEx
+  alias Supavisor.Monitoring.Telem
   alias Supavisor.PromEx.Plugins.Tenant, as: Metrics
 
   @subject Supavisor.MetricsCleaner
@@ -34,7 +36,7 @@ defmodule Supavisor.MetricsCleanerTest do
         ""
       )
 
-    metrics = Supavisor.Monitoring.PromEx.get_metrics()
+    metrics = PromEx.get_metrics()
 
     assert IO.iodata_to_binary(metrics) =~ ~r/non-existent/
 
@@ -44,14 +46,14 @@ defmodule Supavisor.MetricsCleanerTest do
     @subject.clean()
     assert_receive {:metrics, _}
 
-    metrics = Supavisor.Monitoring.PromEx.get_metrics()
+    metrics = PromEx.get_metrics()
 
     refute IO.iodata_to_binary(metrics) =~ ~r/non-existent/
   end
 
   test "sums/counters for unknown tenant are removed" do
     :ok =
-      Supavisor.Monitoring.Telem.handler_action(
+      Telem.handler_action(
         :db_handler,
         :stopped,
         Supavisor.id(
@@ -63,7 +65,7 @@ defmodule Supavisor.MetricsCleanerTest do
         )
       )
 
-    metrics = Supavisor.Monitoring.PromEx.get_metrics()
+    metrics = PromEx.get_metrics()
 
     assert IO.iodata_to_binary(metrics) =~ ~r/non-existent/
 
@@ -72,7 +74,7 @@ defmodule Supavisor.MetricsCleanerTest do
     @subject.clean()
     assert_receive {:metrics, _}
 
-    metrics = Supavisor.Monitoring.PromEx.get_metrics()
+    metrics = PromEx.get_metrics()
 
     refute IO.iodata_to_binary(metrics) =~ ~r/non-existent/
   end
@@ -88,14 +90,14 @@ defmodule Supavisor.MetricsCleanerTest do
       )
 
     series = fn ->
-      Supavisor.Monitoring.PromEx.get_metrics()
+      PromEx.get_metrics()
       |> IO.iodata_to_binary()
       |> String.split("\n")
       |> Enum.filter(&(&1 =~ ~r/^supavisor_db_handler_stopped_count\{.*marked-then-back/))
     end
 
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
     assert [line] = series.()
     assert line =~ ~r/ 2$/
 
@@ -106,7 +108,7 @@ defmodule Supavisor.MetricsCleanerTest do
 
     # The tenant comes back before the sweep: same series, counting on
     :ok = :syn.register(:tenants, id, self())
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
     assert [line] = series.()
     assert line =~ ~r/ 3$/
 
@@ -137,13 +139,13 @@ defmodule Supavisor.MetricsCleanerTest do
       )
 
     series = fn ->
-      Supavisor.Monitoring.PromEx.get_metrics()
+      PromEx.get_metrics()
       |> IO.iodata_to_binary()
       |> String.split("\n")
       |> Enum.filter(&(&1 =~ ~r/^supavisor_db_handler_stopped_count\{.*back-then-down/))
     end
 
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
 
     # Marked
     @subject.clean()
@@ -151,7 +153,7 @@ defmodule Supavisor.MetricsCleanerTest do
 
     # Its pool starts, writes, and is down again before the sweep
     :ok = @subject.pool_started(id)
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
 
     # Not swept: what it wrote may not have been exported yet
     @subject.clean()
@@ -175,14 +177,14 @@ defmodule Supavisor.MetricsCleanerTest do
       )
 
     lines = fn ->
-      Supavisor.Monitoring.PromEx.get_metrics()
+      PromEx.get_metrics()
       |> IO.iodata_to_binary()
       |> String.split("\n")
       |> Enum.filter(&(&1 =~ "marked-gauges"))
     end
 
     :ok = Metrics.emit_pool_telemetry({id, 3, 1})
-    :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
+    :ok = Telem.handler_action(:db_handler, :stopped, id)
 
     assert Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_pool_connections_idle\{/))
     assert Enum.any?(lines.(), &(&1 =~ ~r/^supavisor_db_handler_stopped_count\{/))
@@ -196,7 +198,7 @@ defmodule Supavisor.MetricsCleanerTest do
 
   test "metrics with no reverse tag mapping are cleaned up" do
     {_, {_tags_tid, metric_tids, reverse_tags_tid, cache_tid}} =
-      Peep.Persistent.storage(Supavisor.Monitoring.PromEx.Metrics)
+      Peep.Persistent.storage(PromEx.Metrics)
 
     # Simulate a metric entry whose reverse tag mapping is missing.
     # This can happen if tags_tid and reverse_tags_tid get out of sync.
@@ -227,7 +229,7 @@ defmodule Supavisor.MetricsCleanerTest do
 
   test "tag tables are cleaned up for orphaned tenants" do
     {_, {tags_tid, _metric_tids, reverse_tags_tid, cache_tid}} =
-      Peep.Persistent.storage(Supavisor.Monitoring.PromEx.Metrics)
+      Peep.Persistent.storage(PromEx.Metrics)
 
     :ok =
       Metrics.emit_telemetry_for_tenant(
@@ -243,7 +245,7 @@ defmodule Supavisor.MetricsCleanerTest do
       )
 
     # Trigger a scrape so the cache_tid gets populated via the export path
-    metrics = Supavisor.Monitoring.PromEx.get_metrics()
+    metrics = PromEx.get_metrics()
     assert IO.iodata_to_binary(metrics) =~ "orphan-tags-test"
 
     # The tags map stored in ETS matches the telemetry metadata filtered to @tags
