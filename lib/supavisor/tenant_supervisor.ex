@@ -2,7 +2,6 @@ defmodule Supavisor.TenantSupervisor do
   @moduledoc false
   use Supervisor
 
-  require Logger
   require Supavisor
   alias Supavisor.Manager
   alias Supavisor.SecretChecker

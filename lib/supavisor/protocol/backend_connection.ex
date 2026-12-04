@@ -365,7 +365,7 @@ defmodule Supavisor.Protocol.BackendConnection do
 
   defp parse_input(backend(streaming: {bytes_left, forward?}) = backend, data) do
     case data do
-      <<_::binary-size(bytes_left), rest::binary>> ->
+      <<_::binary-size(^bytes_left), rest::binary>> ->
         from = if forward?, do: 0, else: nil
         parse_input(backend(backend, streaming: nil), data, rest, bytes_left, from, [], false)
 
