@@ -683,7 +683,7 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     # Sends `bin` in two reads, split at `at`, and returns each read's output and the tags
     # recorded across both.
     defp split_send(stream_state, bin, at) do
-      <<first::binary-size(at), second::binary>> = bin
+      <<first::binary-size(^at), second::binary>> = bin
       {:ok, stream_state, first_out} = MessageStreamer.handle_packets(stream_state, first)
       {:ok, stream_state, second_out} = MessageStreamer.handle_packets(stream_state, second)
       hs = MessageStreamer.stream_state(stream_state, :handler_state)

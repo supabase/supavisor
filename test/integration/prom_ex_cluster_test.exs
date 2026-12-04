@@ -1,8 +1,6 @@
 defmodule Supavisor.Integration.PromExClusterTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
-
   alias Supavisor.Monitoring.PromEx
   alias Supavisor.Support.Cluster
   alias Supavisor.Support.Cluster.PortConfig

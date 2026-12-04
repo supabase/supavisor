@@ -1,8 +1,6 @@
 defmodule Supavisor.Integration.PreparedStatementsTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
-
   alias Supavisor.Protocol.PreparedStatements
   alias Supavisor.Support.ProtocolClient
 

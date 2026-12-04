@@ -70,8 +70,10 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert server_name == prepared_statement.name
 
       # Verify the result binary has the correct format
-      assert <<?P, _len::32, ^server_name::binary-size(byte_size(prepared_statement.name)), 0,
-               "select 1", 0, 0, 0>> = result_bin
+      name_size = byte_size(server_name)
+
+      assert <<?P, _len::32, ^server_name::binary-size(^name_size), 0, "select 1", 0, 0, 0>> =
+               result_bin
 
       assert prepared_statement.parse_pkt == result_bin
     end
