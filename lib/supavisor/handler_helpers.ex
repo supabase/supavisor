@@ -1,8 +1,6 @@
 defmodule Supavisor.HandlerHelpers do
   @moduledoc false
 
-  require Supavisor.Protocol.Server, as: Server
-
   @spec sock_send(Supavisor.sock(), iodata()) :: :ok | {:error, term()}
   def sock_send({mod, sock}, data) do
     mod.send(sock, data)
@@ -48,7 +46,7 @@ defmodule Supavisor.HandlerHelpers do
 
           matches ->
             {pos, 1} = List.last(matches)
-            <<name::size(pos)-binary, ?., external_id::binary>> = user
+            <<name::size(^pos)-binary, ?., external_id::binary>> = user
             {:single, {name, external_id, db_name}}
         end
 

@@ -28,7 +28,6 @@ defmodule Supavisor.DbHandler do
 
   require Logger
   require Supavisor
-  require Supavisor.Protocol.Server, as: Server
 
   alias Supavisor.ConnectionParameters
   alias Supavisor.Errors.CheckoutError
@@ -235,7 +234,8 @@ defmodule Supavisor.DbHandler do
       if proxy do
         config.connection_params
       else
-        %ConnectionParameters{config.connection_params | application_name: "Supavisor"}
+        %ConnectionParameters{} = conn_params = config.connection_params
+        %ConnectionParameters{conn_params | application_name: "Supavisor"}
       end
 
     storage_mod = BackendStorage.select(config.tenant_feature_flags)
@@ -1130,7 +1130,7 @@ defmodule Supavisor.DbHandler do
   end
 
   defp take_chunk([bin | rest], remaining, acc) do
-    <<head::binary-size(remaining), tail::binary>> = bin
+    <<head::binary-size(^remaining), tail::binary>> = bin
     {:lists.reverse([head | acc]), [tail | rest]}
   end
 
