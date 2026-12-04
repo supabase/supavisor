@@ -149,10 +149,9 @@ defmodule Supavisor.MetricsCleanerTest do
     @subject.clean()
     assert_receive {:metrics, _}
 
-    # Comes back, writes, and is down again before the sweep
-    :ok = :syn.register(:tenants, id, self())
+    # Its pool starts, writes, and is down again before the sweep
+    :ok = @subject.pool_started(id)
     :ok = Supavisor.Monitoring.Telem.handler_action(:db_handler, :stopped, id)
-    :ok = :syn.unregister(:tenants, id)
 
     # Not swept: what it wrote may not have been exported yet
     @subject.clean()
