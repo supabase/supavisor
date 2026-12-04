@@ -18,15 +18,18 @@ defmodule Supavisor.HandlerHelpers do
     mod.setopts(sock, opts)
   end
 
-  @spec try_get_sni(Supavisor.sock()) :: String.t() | nil
-  def try_get_sni({:ssl, sock}) do
-    case :ssl.connection_information(sock, [:sni_hostname]) do
-      {:ok, [sni_hostname: sni]} -> List.to_string(sni)
-      _ -> nil
+  @doc """
+  What a client handler reads from a finished TLS handshake, in one call: ssl builds its full
+  connection information, session and options included, whichever items are asked for.
+  """
+  @spec tls_info(:ssl.sslsocket()) :: {:ok, map()} | {:error, term()}
+  def tls_info(sock) do
+    items = [:protocol, :selected_cipher_suite, :selected_group, :ecc, :sni_hostname]
+
+    with {:ok, info} <- :ssl.connection_information(sock, items) do
+      {:ok, info |> Map.new() |> Map.update(:sni_hostname, nil, &List.to_string/1)}
     end
   end
-
-  def try_get_sni(_), do: nil
 
   @spec parse_user_info(map) ::
           {:cluster | :single, {String.t() | nil, String.t(), String.t() | nil}}

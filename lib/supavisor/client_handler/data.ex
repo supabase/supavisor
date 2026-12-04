@@ -13,6 +13,7 @@ defmodule Supavisor.ClientHandler.Data do
     :peer_ip,
     :local,
     :ssl,
+    :sni_hostname,
     :auth_context,
     :auth_secrets,
     :connection_params,
