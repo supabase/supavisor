@@ -91,7 +91,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
 
     case binary do
       # Message is complete
-      <<rest_of_message::binary-size(remaining_len), rest::binary>> ->
+      <<rest_of_message::binary-size(^remaining_len), rest::binary>> ->
         handler_state = stream_state(acc, :handler_state)
 
         handler_state =
@@ -127,7 +127,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
     {remaining_len, chunks} = stream_state(acc, :pending_msg)
 
     case binary do
-      <<last_chunk::binary-size(remaining_len), rest::binary>> ->
+      <<last_chunk::binary-size(^remaining_len), rest::binary>> ->
         msg = IO.iodata_to_binary([chunks, last_chunk])
 
         with {:ok, acc} <- handle_pkt(stream_state(acc, pending_msg: nil), msg) do

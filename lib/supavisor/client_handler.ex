@@ -9,7 +9,6 @@ defmodule Supavisor.ClientHandler do
 
   require Logger
 
-  require Record
   require Supavisor
 
   @behaviour :ranch_protocol
@@ -75,7 +74,7 @@ defmodule Supavisor.ClientHandler do
   }
 
   require Supavisor.Protocol.Server, as: Server
-  require Supavisor.Protocol.PreparedStatements, as: PreparedStatements
+  alias Supavisor.Protocol.PreparedStatements
 
   @impl true
   def start_link(ref, transport, opts) do

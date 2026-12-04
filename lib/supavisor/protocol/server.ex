@@ -5,7 +5,6 @@ defmodule Supavisor.Protocol.Server do
   Message Formats: https://www.postgresql.org/docs/current/protocol-message-formats.html
   Error codes https://www.postgresql.org/docs/current/errcodes-appendix.html
   """
-  require Logger
   alias Supavisor.Protocol.Debug
 
   @pkt_header_size 5
@@ -120,7 +119,7 @@ defmodule Supavisor.Protocol.Server do
     payload_len = pkt_len - 4
 
     case rest do
-      <<payload::binary-size(payload_len), rest2::binary>> -> {:ok, char, payload, rest2}
+      <<payload::binary-size(^payload_len), rest2::binary>> -> {:ok, char, payload, rest2}
       _ -> {:error, :incomplete}
     end
   end

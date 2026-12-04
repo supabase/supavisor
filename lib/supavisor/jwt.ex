@@ -2,7 +2,6 @@ defmodule Supavisor.Jwt do
   @moduledoc """
   Parse JWT and verify claims
   """
-  require Logger
 
   defmodule Token do
     @moduledoc false

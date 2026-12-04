@@ -4,7 +4,6 @@ defmodule Supavisor.PromEx.Plugins.OsMon do
   """
 
   use PromEx.Plugin
-  require Logger
 
   @event_memory [:prom_ex, :plugin, :osmon, :memory]
   @event_ram_usage [:prom_ex, :plugin, :osmon, :ram_usage]
