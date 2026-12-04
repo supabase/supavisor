@@ -1,7 +1,6 @@
 defmodule Supavisor.Integration.ProxyTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
   require Record
   require Supavisor
 

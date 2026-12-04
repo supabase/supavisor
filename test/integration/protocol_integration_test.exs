@@ -445,7 +445,7 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
     assert Enum.any?(pkts, &match?(<<?D, _::binary>>, &1))
   end
 
-  defp recv_until_ready_for_query(transport \\ :gen_tcp, sock, buf) do
+  defp recv_until_ready_for_query(transport, sock, buf) do
     {pkts, rest} = Supavisor.Protocol.split_pkts(buf)
 
     if Enum.any?(pkts, &match?(<<?Z, _::binary>>, &1)) do

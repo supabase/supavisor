@@ -1,7 +1,6 @@
 defmodule Supavisor.Integration.UpdateAuthCredentialsTest do
   use SupavisorWeb.ConnCase, async: false
 
-  require Logger
   require Supavisor
 
   alias Postgrex, as: P

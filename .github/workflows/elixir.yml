@@ -134,7 +134,7 @@ jobs:
       - name: Start epmd
         run: epmd -daemon
       - name: Run tests
-        run: mix coveralls.lcov
+        run: mix coveralls.lcov --warnings-as-errors
       - name: Upload Parallel Coverage Report
         uses: coverallsapp/github-action@5cbfd81b66ca5d10c19b062c04de0199c215fb6e # v2.3.7
         with:
@@ -191,7 +191,7 @@ jobs:
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
-        run: mix compile
+        run: mix compile --warnings-as-errors
       - name: Start epmd
         run: epmd -daemon
       - name: Install Node dependencies
@@ -205,7 +205,7 @@ jobs:
           sudo ln -sf /usr/lib/postgresql/17/bin/psql /usr/local/bin/psql
           psql --version
       - name: Run tests
-        run: mix coveralls.lcov --only integration --trace
+        run: mix coveralls.lcov --only integration --trace --warnings-as-errors
       - name: Upload Parallel Coverage Report
         uses: coverallsapp/github-action@5cbfd81b66ca5d10c19b062c04de0199c215fb6e # v2.3.7
         with:
