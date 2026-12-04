@@ -12,7 +12,8 @@ defmodule Supavisor.PeepStorage do
   - tags_tid: tags_map => integer_id (write path)
   - metric_tids: tuple of per-scheduler ETS tables keyed by {metric_id, tags_id}
   - reverse_tags_tid: integer_id => tags_map (export path)
-  - cache_tid: integer_id => formatted_label_binary (prometheus label cache)
+  - cache_tid: integer_id => formatted_label_binary (prometheus label cache),
+    or `:deleted` while the metrics cleaner is sweeping the id
   """
 
   alias Telemetry.Metrics

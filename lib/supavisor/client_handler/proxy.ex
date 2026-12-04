@@ -3,7 +3,6 @@ defmodule Supavisor.ClientHandler.Proxy do
   Handles proxy connection logic for ClientHandler.
   """
 
-  require Logger
   require Supavisor
 
   alias Supavisor.ClientHandler.Proxy.Supervisor, as: ProxySupervisor

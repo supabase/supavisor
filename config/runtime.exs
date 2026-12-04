@@ -46,6 +46,10 @@ config :supavisor, SupavisorWeb.Endpoint,
   http: [
     port: String.to_integer(System.get_env("PORT") || "4000"),
     compress: true,
+    # Cowboy 2.21 resets idle keep-alive connections when request_timeout fires and
+    # drops response data still queued. Keep it above the 2m metrics scrape timeout so
+    # slow clients get the whole /metrics body.
+    protocol_options: [request_timeout: 150_000],
     transport_options: [
       max_connections: String.to_integer(System.get_env("MAX_CONNECTIONS") || "1000"),
       num_acceptors: String.to_integer(System.get_env("NUM_ACCEPTORS") || "100"),
