@@ -2,7 +2,10 @@ defmodule Supavisor.Integration.ProxyTest do
   use Supavisor.DataCase, async: false
 
   require Logger
+  require Record
   require Supavisor
+
+  Record.defrecordp(:sslsocket, Record.extract(:sslsocket, from_lib: "ssl/src/ssl_api.hrl"))
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Postgrex, as: P
@@ -1146,7 +1149,7 @@ defmodule Supavisor.Integration.ProxyTest do
     {:ok, _auth_response} = :ssl.recv(ssl_socket, 0, 5000)
 
     # Get underlying TCP socket and send malformed data to trigger a FATAL alert from server
-    {:sslsocket, {:gen_tcp, tcp_port, _tls_sender, _opts}, _pids} = ssl_socket
+    sslsocket(socket_handle: tcp_port, transport_cb: :gen_tcp) = ssl_socket
 
     # Send garbage data directly to TCP socket to corrupt the TLS stream
     # This will cause the server to send a FATAL alert (Bad Record MAC or Decode Error)
