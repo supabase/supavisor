@@ -352,9 +352,6 @@ config :supavisor,
   logger_burst_limit_max_count: burst_limit_max_count,
   logger_burst_limit_window_time: burst_limit_window_time
 
-config :logger,
-  backends: [:console]
-
 if System.get_env("LOGS_ENGINE") == "logflare" do
   if !System.get_env("LOGFLARE_API_KEY") or !System.get_env("LOGFLARE_SOURCE_ID") do
     raise """
@@ -363,6 +360,5 @@ if System.get_env("LOGS_ENGINE") == "logflare" do
     """
   end
 
-  config :logger,
-    backends: [LogflareLogger.HttpBackend]
+  config :supavisor, logger_backends: [LogflareLogger.HttpBackend]
 end

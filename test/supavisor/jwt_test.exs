@@ -15,7 +15,7 @@ defmodule Supavisor.JwtTest do
 
     test "raises an error for non-binary token" do
       assert_raise FunctionClauseError, fn ->
-        @subject.authorize(123, @secret)
+        apply(@subject, :authorize, [123, @secret])
       end
     end
 

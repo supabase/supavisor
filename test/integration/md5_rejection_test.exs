@@ -2,8 +2,6 @@ defmodule Supavisor.Integration.Md5RejectionTest do
   use Supavisor.DockerComposeMd5Case, async: false
   use Supavisor.DataCase, async: false
 
-  require Logger
-
   alias Postgrex, as: P
 
   @moduletag :integration_docker

@@ -1,8 +1,6 @@
 defmodule Supavisor.Integration.CircuitBreakerClusterTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
-
   alias Supavisor.CircuitBreaker
   alias Supavisor.Errors.CircuitBreakerError
   alias Supavisor.Support.Cluster
