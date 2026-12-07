@@ -18,8 +18,7 @@ defmodule Supavisor.UpstreamTLS do
 
   @type mode :: :off | :warn | :enforce
 
-  @spec mode() :: mode()
-  def mode, do: Application.fetch_env!(:supavisor, :upstream_tls_hostname_check)
+  defp mode, do: Application.fetch_env!(:supavisor, :upstream_tls_hostname_check)
 
   @doc """
   The name the upstream certificate is expected to match: the tenant's SNI
