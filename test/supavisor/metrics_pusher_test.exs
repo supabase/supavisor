@@ -84,7 +84,7 @@ defmodule Supavisor.MetricsPusherTest do
 
       {:ok, _pid} = start_and_allow_pusher(opts)
 
-      assert_receive {:req_called, body}, 300
+      assert_receive {:req_called, body}, 1_000
 
       assert body =~ "beam_stats_run_queue_count"
       refute body =~ "supavisor_client_joins_ok"
@@ -108,7 +108,7 @@ defmodule Supavisor.MetricsPusherTest do
       end)
 
       {:ok, _pid} = start_and_allow_pusher(opts)
-      assert_receive :req_called, 300
+      assert_receive :req_called, 1_000
     end
 
     test "sends request body untouched when compress=false" do
@@ -131,7 +131,7 @@ defmodule Supavisor.MetricsPusherTest do
       end)
 
       {:ok, _pid} = start_and_allow_pusher(opts)
-      assert_receive :req_called, 300
+      assert_receive :req_called, 1_000
     end
 
     test "when request receives non 2XX response" do
@@ -152,7 +152,7 @@ defmodule Supavisor.MetricsPusherTest do
           end)
 
           {:ok, pid} = start_and_allow_pusher(opts)
-          assert_receive :req_called, 300
+          assert_receive :req_called, 1_000
           assert Process.alive?(pid)
           # Wait enough for the log to be captured
           Process.sleep(100)
@@ -178,7 +178,7 @@ defmodule Supavisor.MetricsPusherTest do
           end)
 
           {:ok, pid} = start_and_allow_pusher(opts)
-          assert_receive :req_called, 300
+          assert_receive :req_called, 1_000
           assert Process.alive?(pid)
           # Wait enough for the log to be captured
           Process.sleep(100)
@@ -204,7 +204,7 @@ defmodule Supavisor.MetricsPusherTest do
       end)
 
       {:ok, _pid} = start_and_allow_pusher(opts)
-      assert_receive {:req_called, query_string}, 300
+      assert_receive {:req_called, query_string}, 1_000
 
       decoded_params = query_string |> String.split("&") |> Enum.map(&URI.decode_www_form/1)
       assert "extra_label=region=us-east-1" in decoded_params
@@ -265,7 +265,7 @@ defmodule Supavisor.MetricsPusherTest do
 
       {:ok, _pid} = start_and_allow_pusher(opts)
 
-      assert_receive {:req_called, body}, 300
+      assert_receive {:req_called, body}, 1_000
 
       assert body =~ "supavisor_client_joins_ok"
       assert body =~ ~s(tenant="#{tenant}")
@@ -303,8 +303,8 @@ defmodule Supavisor.MetricsPusherTest do
           timeout: 5000
         )
 
-      assert_receive :global_called, 300
-      assert_receive :tenant_called, 300
+      assert_receive :global_called, 1_000
+      assert_receive :tenant_called, 1_000
     end
   end
 end

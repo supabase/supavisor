@@ -159,10 +159,11 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
     end
 
     test "rejects a client that doesn't use ALPN", ctx do
-      {:ok, ssl} = direct_ssl_connect(ctx.port, [])
-
+      # The server logs the rejection as soon as the handshake completes, so the
+      # connection has to be opened inside the capture.
       log =
         capture_log(fn ->
+          {:ok, ssl} = direct_ssl_connect(ctx.port, [])
           assert {:ok, data} = :ssl.recv(ssl, 0, 5000)
 
           assert {:ok, %Server.Pkt{tag: :error_response, payload: payload}, ""} =
