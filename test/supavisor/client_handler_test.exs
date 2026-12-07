@@ -341,8 +341,19 @@ defmodule Supavisor.ClientHandlerTest do
       assert_received {:"$gen_cast", {:expect_messages, 5, []}}
     end
 
-    test "does not send an expectation in session mode", %{data: data} do
+    test "forwards the forwarded messages to the DbHandler in session mode", %{data: data} do
       data = %{data | mode: :session}
+
+      batch = <<?Q, 12::32, "SELECT 1">> <> <<?Q, 12::32, "SELECT 2">>
+
+      assert {:keep_state, _data} =
+               @subject.handle_event(:info, {:tcp, :sock, batch}, :busy, data)
+
+      assert_received {:"$gen_cast", {:expect_messages, 1, [?Q, ?Q]}}
+    end
+
+    test "does not send an expectation in proxy mode", %{data: data} do
+      data = %{data | mode: :proxy}
 
       batch = <<?Q, 12::32, "SELECT 1">> <> <<?Q, 12::32, "SELECT 2">>
 
