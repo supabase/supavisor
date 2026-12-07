@@ -5,15 +5,20 @@ defmodule Supavisor.MixProject do
     [
       app: :supavisor,
       version: version(),
-      elixir: "~> 1.14",
+      elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
       deps: deps(),
       releases: releases(),
       dialyzer: [plt_add_apps: [:mix]],
-      test_coverage: [tool: ExCoveralls],
-      preferred_cli_env: [
+      test_coverage: [tool: ExCoveralls]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
         coveralls: :test,
         "coveralls.html": :test,
         "coveralls.github": :test,
@@ -62,6 +67,7 @@ defmodule Supavisor.MixProject do
       {:open_api_spex, "~> 3.16"},
       {:libcluster, "~> 3.5"},
       {:logflare_logger_backend, github: "Logflare/logflare_logger_backend", tag: "v0.11.4"},
+      {:logger_backends, "~> 1.0"},
       {:distillery, "~> 2.1"},
       {:cachex, "~> 3.6"},
       {:inet_cidr, "~> 1.0.0"},

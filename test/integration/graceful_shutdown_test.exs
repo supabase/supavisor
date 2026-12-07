@@ -1,7 +1,6 @@
 defmodule Supavisor.Integration.GracefulShutdownTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
   require Supavisor
 
   alias Postgrex, as: P

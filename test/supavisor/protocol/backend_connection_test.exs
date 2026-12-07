@@ -58,7 +58,7 @@ defmodule Supavisor.Protocol.BackendConnectionTest do
       assert {_backend, [^forwarded], true} = BackendConnection.recv(backend, responses)
 
       for at <- 0..byte_size(responses) do
-        <<first::binary-size(at), second::binary>> = responses
+        <<first::binary-size(^at), second::binary>> = responses
         {backend, first_out, _} = BackendConnection.recv(backend, first)
         {backend, second_out, _} = BackendConnection.recv(backend, second)
 
@@ -483,7 +483,7 @@ defmodule Supavisor.Protocol.BackendConnectionTest do
 
     test "a write without a parked one is a bug" do
       assert_raise FunctionClauseError, fn ->
-        BackendConnection.send_parked_write(new(), [bind("s1")])
+        apply(BackendConnection, :send_parked_write, [new(), [bind("s1")]])
       end
     end
 

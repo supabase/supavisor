@@ -29,7 +29,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
     Protocol.StartupOptions
   }
 
-  require Supavisor.Protocol.PreparedStatements, as: PreparedStatements
+  alias Supavisor.Protocol.PreparedStatements
 
   @type packet_processing_result ::
           {:ok, MessageStreamer.stream_state(), [PreparedStatements.handled_pkt()] | binary()}
