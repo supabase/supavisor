@@ -978,10 +978,11 @@ defmodule Supavisor.ClientHandler do
       Telem.pool_checkout_time(System.monotonic_time(:microsecond) - start, data.id, same_box)
       {:ok, {data.pool, db_pid, db_sock}}
     else
-      {:error, %Supavisor.Errors.DbHandlerExitedError{}} ->
+      {:error, %DbHandlerExitedError{pid: pid, reason: reason}} ->
         if attempt < @max_checkout_retries do
           Logger.warning(
-            "ClientHandler: DbHandler exited during checkout, retrying (attempt #{attempt + 1})"
+            "ClientHandler: DbHandler exited during checkout, retrying (attempt #{attempt + 1}): " <>
+              "#{inspect(pid)} #{inspect(reason)}"
           )
 
           maybe_checkout(event, data, attempt + 1)
