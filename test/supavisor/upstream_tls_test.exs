@@ -125,6 +125,99 @@ defmodule Supavisor.UpstreamTLSTest do
     end
   end
 
+  describe "maybe_log_rejection/3" do
+    @message "Upstream TLS certificate does not match host db.example.com"
+
+    test "logs a hostname mismatch as an error in enforce mode" do
+      put_mode(:enforce)
+      assert {:error, reason} = connect(["other.example.com"], "db.example.com")
+
+      log =
+        capture_log([level: :error], fn ->
+          assert :ok = UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
+        end)
+
+      assert log =~ @message
+
+      assert capture_log([level: :critical], fn ->
+               UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
+             end) == ""
+    end
+
+    test "uses the same message as the warn mode warning" do
+      put_mode(:warn)
+
+      warn_log =
+        capture_log(fn ->
+          assert {:ok, _} = connect(["other.example.com"], "db.example.com")
+        end)
+
+      put_mode(:enforce)
+      assert {:error, reason} = connect(["other.example.com"], "db.example.com")
+      error_log = capture_log(fn -> UpstreamTLS.maybe_log_rejection(reason, "db.example.com") end)
+
+      assert warn_log =~ @message
+      assert error_log =~ @message
+    end
+
+    test "logs a mismatch against an iPAddress SAN" do
+      put_mode(:enforce)
+      assert {:error, reason} = connect([{:ip, {10, 0, 0, 1}}], "127.0.0.1")
+
+      log = capture_log(fn -> UpstreamTLS.maybe_log_rejection(reason, "127.0.0.1") end)
+
+      assert log =~ "does not match host 127.0.0.1"
+    end
+
+    test "logs a certificate without SANs" do
+      put_mode(:enforce)
+
+      # Shape taken from `path_validation_alert/3` in OTP's ssl_handshake.erl,
+      # `pkix_test_data/1` can't build a certificate without SANs.
+      reason =
+        {:tls_alert,
+         {:bad_certificate,
+          ~c"TLS client: In state certify generated CLIENT ALERT: Fatal - Bad Certificate\n " ++
+            ~c"{bad_cert,{hostname_check_failed,missing_subject_altnames}}"}}
+
+      log = capture_log(fn -> UpstreamTLS.maybe_log_rejection(reason, "db.example.com") end)
+
+      assert log =~ @message
+    end
+
+    test "logs nothing in warn and off modes" do
+      put_mode(:enforce)
+      assert {:error, reason} = connect(["other.example.com"], "db.example.com")
+
+      for mode <- [:warn, :off] do
+        put_mode(mode)
+
+        assert capture_log(fn ->
+                 UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
+               end) == ""
+      end
+    end
+
+    test "ignores other handshake failures" do
+      put_mode(:enforce)
+
+      reasons = [
+        {:tls_alert, {:unknown_ca, ~c"TLS client: In state certify generated CLIENT ALERT"}},
+        {:tls_alert, {:bad_certificate, ~c"{bad_cert,invalid_signature}"}},
+        :closed,
+        :timeout,
+        :ssl_not_available,
+        {:options, {:cacerts, []}}
+      ]
+
+      for reason <- reasons do
+        assert capture_log(fn ->
+                 assert :ok = UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
+               end) == ""
+      end
+    end
+  end
+
   # Each caller builds its own upstream `:ssl` options. These check the
   # wiring (reference host, merged hostname check options) per caller; the
   # behaviour of the check itself is covered above.

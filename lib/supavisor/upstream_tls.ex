@@ -10,7 +10,8 @@ defmodule Supavisor.UpstreamTLS do
     * `:warn` - check it during the handshake, log a warning and emit
       `[:supavisor, :upstream_tls, :hostname_mismatch]` on mismatch, but keep
       the connection.
-    * `:enforce` - let `:ssl` reject the handshake on mismatch.
+    * `:enforce` - let `:ssl` reject the handshake on mismatch. The data path
+      (`Supavisor.DbHandler`) also logs the rejection, see `maybe_log_rejection/3`.
   """
 
   require Logger
@@ -65,16 +66,38 @@ defmodule Supavisor.UpstreamTLS do
   # once per handshake, and what keeps the connection open in `:warn` mode.
   defp report_mismatch(cert, host, metadata) do
     if not :public_key.pkix_verify_hostname(cert, [reference_id(host)]) do
-      Logger.warning(
-        "Upstream TLS certificate does not match host #{host}",
-        Map.to_list(metadata)
-      )
+      Logger.warning(mismatch_message(host), Map.to_list(metadata))
 
       :telemetry.execute([:supavisor, :upstream_tls, :hostname_mismatch], %{count: 1}, metadata)
     end
 
     true
   end
+
+  @doc """
+  Logs, as an error, a handshake failure caused by the hostname check. Meant
+  for callers that get the `:ssl.connect/3` result, in `:enforce` mode, where
+  `:ssl` rejects the handshake without telling us the expected host. Uses the
+  same message as the `:warn` mode warning. Any other `reason`, or any other
+  mode, is ignored.
+  """
+  @spec maybe_log_rejection(term(), charlist() | String.t(), map()) :: :ok
+  def maybe_log_rejection(reason, host, metadata \\ %{}) do
+    if mode() == :enforce and hostname_check_failed?(reason) do
+      Logger.error(mismatch_message(host), Map.to_list(metadata))
+    end
+  end
+
+  # `:ssl` reports the failure as
+  # `{:tls_alert, {:bad_certificate, ~c"... {bad_cert,{hostname_check_failed,..."}}`.
+  defp hostname_check_failed?({:tls_alert, {:bad_certificate, details}})
+       when is_list(details) or is_binary(details) do
+    details |> IO.chardata_to_string() |> String.contains?("hostname_check_failed")
+  end
+
+  defp hostname_check_failed?(_), do: false
+
+  defp mismatch_message(host), do: "Upstream TLS certificate does not match host #{host}"
 
   defp reference_id(host) do
     case :inet.parse_address(host) do

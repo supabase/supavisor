@@ -353,6 +353,9 @@ defmodule Supavisor.DbHandler do
 
           {:error, reason} ->
             Logger.error("DbHandler: Handshake error #{inspect(reason)}")
+
+            UpstreamTLS.maybe_log_rejection(reason, sni(conn_params), %{host: conn_params.host})
+
             handle_connection_failure(reason, data)
         end
 
