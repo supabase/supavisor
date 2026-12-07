@@ -17,7 +17,8 @@ defmodule SupavisorWeb.Router do
       pipeline: :api,
       secret: :api_jwt_secret,
       blocklist: :api_blocklist,
-      jwks: :api_jwks_config
+      jwks: :api_jwks_config,
+      hmac_disabled: :api_jwt_hmac_disabled
     )
 
     plug(OpenApiSpex.Plug.PutApiSpec, module: SupavisorWeb.ApiSpec)
@@ -72,6 +73,8 @@ defmodule SupavisorWeb.Router do
     delete("/tenants/:external_id/pools", PoolController, :stop)
 
     get("/health", TenantController, :health)
+    get("/nodes", OpsController, :index)
+    post("/nodes/:nodehost/shutdown", OpsController, :shutdown_node)
     post("/rebalance", PoolController, :rebalance)
 
     get("/clusters/:alias", ClusterController, :show)

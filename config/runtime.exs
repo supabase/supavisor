@@ -225,6 +225,12 @@ if downstream_v2_configured? and
   raise "v2 certificates are configured but no default downstream certificate is configured"
 end
 
+config :supavisor,
+  tls_handshake_queue_target_ms:
+    System.get_env("TLS_HANDSHAKE_QUEUE_TARGET_MS", "100") |> String.to_integer(),
+  tls_handshake_queue_interval_ms:
+    System.get_env("TLS_HANDSHAKE_QUEUE_INTERVAL_MS", "1000") |> String.to_integer()
+
 if config_env() != :test do
   trusted_issuer =
     "API_JWT_TRUSTED_ISSUER" |> System.get_env("") |> String.trim() |> String.trim_trailing("/")
@@ -254,6 +260,19 @@ if config_env() != :test do
         raise "UPSTREAM_TLS_HOSTNAME_CHECK must be one of off, warn, enforce, got: #{inspect(other)}"
     end
 
+  api_jwt_hmac_disabled = Supavisor.Helpers.get_env_bool("API_JWT_HMAC_DISABLED", false)
+
+  if api_jwt_hmac_disabled and is_nil(api_jwks_config) do
+    raise "API_JWT_HMAC_DISABLED requires API_JWT_TRUSTED_ISSUER, API_JWT_ALLOWED_SUBS and " <>
+            "API_JWT_EXPECTED_AUD: with HMAC off and JWKS not configured every /api request is rejected"
+  end
+
+  api_jwt_secret = System.get_env("API_JWT_SECRET")
+
+  if not api_jwt_hmac_disabled and (is_nil(api_jwt_secret) or api_jwt_secret == "") do
+    raise "API_JWT_SECRET must be set when API_JWT_HMAC_DISABLED is false"
+  end
+
   config :supavisor,
     session_proxy_ports:
       System.get_env("SESSION_PROXY_PORTS", "12100,12101,12102,12103")
@@ -265,8 +284,9 @@ if config_env() != :test do
     region: System.get_env("REGION") || System.get_env("FLY_REGION"),
     fly_alloc_id: System.get_env("FLY_ALLOC_ID"),
     jwt_claim_validators: System.get_env("JWT_CLAIM_VALIDATORS", "{}") |> JSON.decode!(),
-    api_jwt_secret: System.get_env("API_JWT_SECRET"),
+    api_jwt_secret: api_jwt_secret,
     api_jwks_config: api_jwks_config,
+    api_jwt_hmac_disabled: api_jwt_hmac_disabled,
     metrics_jwt_secret: System.get_env("METRICS_JWT_SECRET"),
     proxy_port_transaction:
       System.get_env("PROXY_PORT_TRANSACTION", "6543") |> String.to_integer(),

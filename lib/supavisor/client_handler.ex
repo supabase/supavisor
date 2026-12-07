@@ -22,6 +22,8 @@ defmodule Supavisor.ClientHandler do
   @max_checkout_retries 2
   @timeout_subscribe 500
   @ssl_handshake_timeout 2_500
+  @tls_handshake_record 0x16
+  @alpn_protocol "postgresql"
   @handshake_timeout 5_000
   @clients_registry Supavisor.Registry.TenantClients
   @proxy_clients_registry Supavisor.Registry.TenantProxyClients
@@ -35,7 +37,8 @@ defmodule Supavisor.ClientHandler do
     Manager,
     Monitoring.Telem,
     Protocol.Debug,
-    Tenants
+    Tenants,
+    TLSHandshake
   }
 
   alias Supavisor.ClientHandler.{
@@ -59,6 +62,7 @@ defmodule Supavisor.ClientHandler do
     CheckoutTimeoutError,
     ClientSocketClosedError,
     DbHandlerExitedError,
+    DirectSslRejectedError,
     HandshakeTimeoutError,
     JitUnauthorizedError,
     MaxConnectionsError,
@@ -111,7 +115,11 @@ defmodule Supavisor.ClientHandler do
     local = opts[:local] || false
 
     Logger.metadata(peer_ip: peer_ip, local: local, tls: false, state: :init)
-    :ok = trans.setopts(sock, active: @switch_active_count)
+
+    # Ensure buffer >= recbuf, so a read isn't capped at the 1460 byte default.
+    # Set once at connection time as best effort; OS may adjust recbuf later via auto-tuning.
+    {:ok, [{:recbuf, recbuf}]} = :inet.getopts(sock, [:recbuf])
+    :ok = trans.setopts(sock, active: @switch_active_count, buffer: recbuf)
     Logger.debug("ClientHandler is: #{inspect(self())}")
 
     now = System.monotonic_time()
@@ -174,20 +182,15 @@ defmodule Supavisor.ClientHandler do
         :handshake,
         %{sock: sock} = data
       ) do
-    certs_keys = Helpers.downstream_certs_keys()
+    tls_options = Helpers.downstream_tls_options()
 
     # SSL negotiation, S/N/Error
-    if certs_keys != [] do
+    if tls_options do
       :ok = HandlerHelpers.setopts(sock, active: false)
 
-      opts = [
-        verify: :verify_none,
-        certs_keys: certs_keys,
-        sni_fun: &downstream_sni_options/1
-      ]
-
       with :ok <- client_sock_send(data, "S", :handshake),
-           {:ok, ssl_sock} <- :ssl.handshake(elem(sock, 1), opts, @ssl_handshake_timeout) do
+           {:ok, ssl_sock} <-
+             TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout) do
         socket = {:ssl, ssl_sock}
         :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
         Logger.metadata(tls: true)
@@ -195,6 +198,12 @@ defmodule Supavisor.ClientHandler do
       else
         {:error, %ClientSocketClosedError{} = exception} ->
           Error.terminate_with_error(data, exception, :handshake)
+
+        {:error, :overloaded} ->
+          # The client has our "S" and expects TLS next, so a Postgres error would read as a
+          # broken TLS record. Refuse with a TLS alert instead.
+          _ = HandlerHelpers.sock_send(sock, TLSHandshake.overloaded_alert())
+          Error.terminate_with_error(data, %SslHandshakeError{reason: :overloaded}, :handshake)
 
         {:error, reason} ->
           Error.terminate_with_error(data, %SslHandshakeError{reason: reason}, :handshake)
@@ -211,6 +220,54 @@ defmodule Supavisor.ClientHandler do
         {:error, exception} ->
           Error.terminate_with_error(data, exception, :handshake)
       end
+    end
+  end
+
+  # Direct SSL: the client starts the TLS handshake without an SSLRequest. A startup
+  # packet can't begin with the TLS handshake record type, as its length would be too large.
+  def handle_event(
+        :info,
+        {:tcp, _, <<@tls_handshake_record, _::binary>> = client_hello},
+        :handshake,
+        %{sock: {:gen_tcp, port} = sock} = data
+      ) do
+    case Helpers.downstream_certs_keys() do
+      [] ->
+        Error.terminate_with_error(
+          data,
+          %DirectSslRejectedError{reason: :no_certificate},
+          :handshake
+        )
+
+      certs_keys ->
+        opts = [alpn_preferred_protocols: [@alpn_protocol]] ++ downstream_ssl_opts(certs_keys)
+
+        # The ClientHello was already read from the socket. Requeue it, together with any
+        # data buffered after it, so `:gen_tcp.controlling_process/2` forwards it to the
+        # TLS connection process when `:ssl.handshake/3` takes over the socket.
+        with :ok <- HandlerHelpers.setopts(sock, active: false),
+             send(self(), {:tcp, port, receive_tcp_buffered(port, client_hello)}),
+             {:ok, ssl_sock} <- :ssl.handshake(port, opts, @ssl_handshake_timeout) do
+          socket = {:ssl, ssl_sock}
+          data = %{data | sock: socket, ssl: true}
+          Logger.metadata(tls: true)
+
+          case :ssl.negotiated_protocol(ssl_sock) do
+            {:ok, @alpn_protocol} ->
+              :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
+              {:keep_state, data}
+
+            {:error, :protocol_not_negotiated} ->
+              Error.terminate_with_error(
+                data,
+                %DirectSslRejectedError{reason: :no_alpn},
+                :handshake
+              )
+          end
+        else
+          {:error, reason} ->
+            Error.terminate_with_error(data, %SslHandshakeError{reason: reason}, :handshake)
+        end
     end
   end
 
@@ -1190,12 +1247,15 @@ defmodule Supavisor.ClientHandler do
   defp upstream_tls(%{use_jit: true}, ssl?), do: ssl?
   defp upstream_tls(%{upstream_ssl: upstream_ssl}, _ssl?), do: upstream_ssl
 
-  defp downstream_sni_options(sni_hostname) do
-    with true <- Helpers.downstream_v2_sni_hostname?(sni_hostname),
-         [_ | _] = certs_keys <- Helpers.downstream_v2_certs_keys() do
-      [certs_keys: certs_keys]
-    else
-      _ -> :undefined
+  defp downstream_ssl_opts(certs_keys) do
+    [verify: :verify_none, certs_keys: certs_keys, sni_fun: &Helpers.downstream_sni_options/1]
+  end
+
+  defp receive_tcp_buffered(port, acc) do
+    receive do
+      {:tcp, ^port, bin} -> receive_tcp_buffered(port, [acc | bin])
+    after
+      0 -> IO.iodata_to_binary(acc)
     end
   end
 

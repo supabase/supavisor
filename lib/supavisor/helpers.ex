@@ -2,6 +2,8 @@ defmodule Supavisor.Helpers do
   @moduledoc false
   require Logger
 
+  @max_scram_iterations 32_768
+
   @spec check_creds_get_ver(map) :: {:ok, String.t() | nil} | {:error, String.t()}
 
   def check_creds_get_ver(%{"require_user" => false} = params) do
@@ -229,6 +231,47 @@ defmodule Supavisor.Helpers do
     )
   end
 
+  @downstream_tls_options_key {__MODULE__, :downstream_tls_options}
+
+  @doc """
+  Processes the downstream TLS options from the application env once, for
+  `downstream_tls_options/0`. Called at startup, and must be called again after that env changes.
+  """
+  @spec load_downstream_tls_options() :: :ok
+  def load_downstream_tls_options do
+    tls_options =
+      case downstream_certs_keys() do
+        [] ->
+          nil
+
+        certs_keys ->
+          Supavisor.TLSHandshake.handle_options(
+            verify: :verify_none,
+            certs_keys: certs_keys,
+            sni_fun: &downstream_sni_options/1
+          )
+      end
+
+    :persistent_term.put(@downstream_tls_options_key, tls_options)
+  end
+
+  @doc """
+  The downstream TLS options for `Supavisor.TLSHandshake.handshake/3`, or nil when no
+  certificate is configured.
+  """
+  @spec downstream_tls_options() :: Supavisor.TLSHandshake.options() | nil
+  def downstream_tls_options, do: :persistent_term.get(@downstream_tls_options_key)
+
+  @doc false
+  def downstream_sni_options(sni_hostname) do
+    with true <- downstream_v2_sni_hostname?(sni_hostname),
+         [_ | _] = certs_keys <- downstream_v2_certs_keys() do
+      [certs_keys: certs_keys]
+    else
+      _ -> :undefined
+    end
+  end
+
   @doc """
   Builds the SCRAM client-final message and returns `{client_final, server_signature, derived_secrets}`.
 
@@ -253,7 +296,11 @@ defmodule Supavisor.Helpers do
     i = srv_first.i
 
     salted_password =
-      :pgo_scram.hi(PgSASLprep.scram_normalize(IO.iodata_to_binary(secrets.password)), salt, i)
+      scram_salted_password(
+        PgSASLprep.scram_normalize(IO.iodata_to_binary(secrets.password)),
+        salt,
+        i
+      )
 
     client_key = :pgo_scram.hmac(salted_password, "Client Key")
     stored_key = :pgo_scram.h(client_key)
@@ -308,7 +355,7 @@ defmodule Supavisor.Helpers do
         %Supavisor.Secrets.SASLSecrets{} = secrets
       ) do
     salted_password =
-      :pgo_scram.hi(
+      scram_salted_password(
         PgSASLprep.scram_normalize(IO.iodata_to_binary(password)),
         secrets.salt,
         secrets.iterations
@@ -317,6 +364,37 @@ defmodule Supavisor.Helpers do
     client_key = :pgo_scram.hmac(salted_password, "Client Key")
     stored_key = :pgo_scram.h(client_key)
     stored_key == secrets.stored_key
+  end
+
+  @doc """
+  Computes the SCRAM `SaltedPassword := Hi(password, salt, i)` from RFC 5802,
+  which is PBKDF2 with HMAC-SHA-256 and a 32-byte output.
+
+  The password must already be SASLprep-normalized. The iteration count must be
+  within `1..max_scram_iterations()`.
+
+  Failures raise without the arguments in the stacktrace, so a crash report
+  never contains the password.
+  """
+  @spec scram_salted_password(binary(), binary(), pos_integer()) :: binary()
+  def scram_salted_password(password, salt, iterations) do
+    if valid_scram_iterations?(iterations) do
+      try do
+        :crypto.pbkdf2_hmac(:sha256, password, salt, iterations, 32)
+      catch
+        _kind, _reason -> raise "SCRAM salted password derivation failed"
+      end
+    else
+      raise ArgumentError, "invalid SCRAM iteration count"
+    end
+  end
+
+  @spec max_scram_iterations() :: pos_integer()
+  def max_scram_iterations, do: @max_scram_iterations
+
+  @spec valid_scram_iterations?(term()) :: boolean()
+  def valid_scram_iterations?(iterations) do
+    is_integer(iterations) and iterations >= 1 and iterations <= @max_scram_iterations
   end
 
   def signatures(stored_key, server_key, srv_first, client_nonce, user_name, channel) do
