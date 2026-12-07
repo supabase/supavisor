@@ -355,7 +355,7 @@ defmodule Supavisor.DbHandler do
           {:error, reason} ->
             Logger.error("DbHandler: Handshake error #{inspect(reason)}")
 
-            UpstreamTLS.maybe_log_rejection(reason, sni(conn_params), %{host: conn_params.host})
+            UpstreamTLS.maybe_log_rejection(reason, sni(conn_params), host: conn_params.host)
 
             handle_connection_failure(reason, data)
         end
@@ -894,7 +894,7 @@ defmodule Supavisor.DbHandler do
           cacerts: [conn_params.upstream_tls_ca],
           server_name_indication: sni(conn_params),
           receiver_spawn_opts: [min_heap_size: 2048]
-        ] ++ UpstreamTLS.ssl_opts(sni(conn_params), %{host: conn_params.host})
+        ] ++ UpstreamTLS.ssl_opts(sni(conn_params), host: conn_params.host)
 
       verify when verify in [:none, nil] ->
         [verify: :verify_none, receiver_spawn_opts: [min_heap_size: 2048]]

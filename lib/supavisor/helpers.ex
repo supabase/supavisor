@@ -185,7 +185,7 @@ defmodule Supavisor.Helpers do
         verify: :verify_peer,
         cacerts: [upstream_cert(params["upstream_tls_ca"])],
         server_name_indication: sni
-      ] ++ Supavisor.UpstreamTLS.ssl_opts(sni, %{host: params["db_host"]})
+      ] ++ Supavisor.UpstreamTLS.ssl_opts(sni, host: params["db_host"])
     else
       [verify: :verify_none]
     end

@@ -185,7 +185,7 @@ defmodule Supavisor.AuthQuery do
       verify: :verify_peer,
       cacerts: [Helpers.upstream_cert(tenant.upstream_tls_ca)],
       server_name_indication: sni
-    ] ++ UpstreamTLS.ssl_opts(sni, %{host: tenant.db_host})
+    ] ++ UpstreamTLS.ssl_opts(sni, host: tenant.db_host)
   end
 
   def build_ssl_options(_tenant) do

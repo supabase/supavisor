@@ -43,8 +43,8 @@ defmodule Supavisor.UpstreamTLS do
     * `:off` replaces the name matching with one that always succeeds.
     * `:warn` hooks into the check, see `report_mismatch/3`.
   """
-  @spec ssl_opts(charlist(), map()) :: keyword()
-  def ssl_opts(host, metadata \\ %{}) do
+  @spec ssl_opts(charlist(), keyword()) :: keyword()
+  def ssl_opts(host, metadata \\ []) do
     case mode() do
       :enforce ->
         []
@@ -71,9 +71,13 @@ defmodule Supavisor.UpstreamTLS do
   # once per handshake, and what keeps the connection open in `:warn` mode.
   defp report_mismatch(cert, host, metadata) do
     if not :public_key.pkix_verify_hostname(cert, [reference_id(host)]) do
-      Logger.warning(mismatch_message(host), Map.to_list(metadata))
+      Logger.warning(mismatch_message(host), metadata)
 
-      :telemetry.execute([:supavisor, :upstream_tls, :hostname_mismatch], %{count: 1}, metadata)
+      :telemetry.execute(
+        [:supavisor, :upstream_tls, :hostname_mismatch],
+        %{count: 1},
+        Map.new(metadata)
+      )
     end
 
     true
@@ -86,10 +90,10 @@ defmodule Supavisor.UpstreamTLS do
   same message as the `:warn` mode warning. Any other `reason`, or any other
   mode, is ignored.
   """
-  @spec maybe_log_rejection(term(), charlist() | String.t(), map()) :: :ok
-  def maybe_log_rejection(reason, host, metadata \\ %{}) do
+  @spec maybe_log_rejection(term(), charlist() | String.t(), keyword()) :: :ok
+  def maybe_log_rejection(reason, host, metadata \\ []) do
     if mode() == :enforce and hostname_check_failed?(reason) do
-      Logger.error(mismatch_message(host), Map.to_list(metadata))
+      Logger.error(mismatch_message(host), metadata)
     end
 
     :ok

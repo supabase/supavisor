@@ -344,7 +344,7 @@ defmodule Supavisor.UpstreamTLSTest do
           verify: :verify_peer,
           cacerts: client_config[:cacerts],
           server_name_indication: sni
-        ] ++ UpstreamTLS.ssl_opts(sni, %{host: host})
+        ] ++ UpstreamTLS.ssl_opts(sni, host: host)
 
     :ssl.connect(~c"localhost", port, opts)
   end
