@@ -190,11 +190,13 @@ defmodule Supavisor.ClientHandler do
 
       with :ok <- client_sock_send(data, "S", :handshake),
            {:ok, ssl_sock} <-
-             TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout) do
+             TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout),
+           {:ok, tls_info} <- client_tls_info(data, ssl_sock) do
         socket = {:ssl, ssl_sock}
+        Telem.client_tls_handshake(tls_info)
         :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
-        Logger.metadata(tls: true)
-        {:keep_state, %{data | sock: socket, ssl: true}}
+        Logger.metadata(tls: true, tls_group: tls_info.group)
+        {:keep_state, %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}}
       else
         {:error, %ClientSocketClosedError{} = exception} ->
           Error.terminate_with_error(data, exception, :handshake)
@@ -298,7 +300,7 @@ defmodule Supavisor.ClientHandler do
         :internal,
         {:hello, %StartupParams{} = startup_params},
         :handshake,
-        %{sock: sock} = data
+        data
       ) do
     %StartupParams{
       type: type,
@@ -314,8 +316,6 @@ defmodule Supavisor.ClientHandler do
       invalid_options: invalid_options,
       unknown_options: unknown_options
     } = startup_params
-
-    sni_hostname = HandlerHelpers.try_get_sni(sock)
 
     # When receiving a proxied connection on a local listener, client_tls and
     # client_ip carry the original client's TLS status and IP address (the socket
@@ -344,7 +344,7 @@ defmodule Supavisor.ClientHandler do
       tls: effective_ssl
     )
 
-    case Tenants.get_user_cache(type, user, tenant_or_alias, sni_hostname) do
+    case Tenants.get_user_cache(type, user, tenant_or_alias, data.sni_hostname) do
       {:ok, info} ->
         upstream_tls = upstream_tls(info.tenant, effective_ssl)
 
@@ -1145,6 +1145,17 @@ defmodule Supavisor.ClientHandler do
       {:error, reason} ->
         {:error,
          %ClientSocketClosedError{mode: data.mode, client_state: client_state, reason: reason}}
+    end
+  end
+
+  defp client_tls_info(data, ssl_sock) do
+    case HandlerHelpers.tls_info(ssl_sock) do
+      {:ok, tls_info} ->
+        {:ok, tls_info}
+
+      {:error, reason} ->
+        {:error,
+         %ClientSocketClosedError{mode: data.mode, client_state: :handshake, reason: reason}}
     end
   end
 
