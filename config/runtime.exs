@@ -245,6 +245,15 @@ if config_env() != :test do
       }
     end
 
+  upstream_tls_hostname_check =
+    case System.get_env("UPSTREAM_TLS_HOSTNAME_CHECK", "warn") do
+      mode when mode in ["off", "warn", "enforce"] ->
+        String.to_atom(mode)
+
+      other ->
+        raise "UPSTREAM_TLS_HOSTNAME_CHECK must be one of off, warn, enforce, got: #{inspect(other)}"
+    end
+
   config :supavisor,
     session_proxy_ports:
       System.get_env("SESSION_PROXY_PORTS", "12100,12101,12102,12103")
@@ -265,8 +274,7 @@ if config_env() != :test do
     prom_poll_rate: System.get_env("PROM_POLL_RATE", "15000") |> String.to_integer(),
     ena_interface: System.get_env("ENA_INTERFACE"),
     global_upstream_ca: upstream_ca,
-    upstream_tls_hostname_check:
-      System.get_env("UPSTREAM_TLS_HOSTNAME_CHECK", "warn") |> String.to_existing_atom(),
+    upstream_tls_hostname_check: upstream_tls_hostname_check,
     global_downstream_cert: downstream_cert,
     global_downstream_key: downstream_key,
     global_downstream_ec_cert: downstream_ec_cert,

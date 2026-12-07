@@ -40,6 +40,12 @@ defmodule Supavisor.UpstreamTLSTest do
       assert UpstreamTLS.reference_host(nil, "db.example.com") == ~c"db.example.com"
       assert UpstreamTLS.reference_host(~c"sni.example.com", "db") == ~c"sni.example.com"
     end
+
+    test "accepts an IP address tuple as the DB host" do
+      assert UpstreamTLS.reference_host(nil, {10, 0, 0, 1}) == ~c"10.0.0.1"
+      assert UpstreamTLS.reference_host(nil, {0, 0, 0, 0, 0, 0, 0, 1}) == ~c"::1"
+      assert UpstreamTLS.reference_host("sni.example.com", {10, 0, 0, 1}) == ~c"sni.example.com"
+    end
   end
 
   describe "ssl_opts/2 with a DNS name host" do

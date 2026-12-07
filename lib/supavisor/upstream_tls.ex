@@ -19,15 +19,21 @@ defmodule Supavisor.UpstreamTLS do
   @type mode :: :off | :warn | :enforce
 
   @spec mode() :: mode()
-  def mode, do: Application.get_env(:supavisor, :upstream_tls_hostname_check, :warn)
+  def mode, do: Application.fetch_env!(:supavisor, :upstream_tls_hostname_check)
 
   @doc """
   The name the upstream certificate is expected to match: the tenant's SNI
   hostname, falling back to the DB host. Use it for both the `:ssl`
   `server_name_indication` option and `ssl_opts/2`, so the two can't drift.
   """
-  @spec reference_host(String.t() | charlist() | nil, String.t() | charlist()) :: charlist()
-  def reference_host(sni_hostname, db_host), do: to_charlist(sni_hostname || db_host)
+  @spec reference_host(
+          String.t() | charlist() | nil,
+          String.t() | charlist() | :inet.ip_address()
+        ) :: charlist()
+  def reference_host(sni_hostname, db_host), do: to_host(sni_hostname || db_host)
+
+  defp to_host(ip) when is_tuple(ip), do: :inet.ntoa(ip)
+  defp to_host(host), do: to_charlist(host)
 
   @doc """
   Extra `:ssl` options for the hostname check, to be merged into the
@@ -86,6 +92,8 @@ defmodule Supavisor.UpstreamTLS do
     if mode() == :enforce and hostname_check_failed?(reason) do
       Logger.error(mismatch_message(host), Map.to_list(metadata))
     end
+
+    :ok
   end
 
   # `:ssl` reports the failure as

@@ -31,6 +31,7 @@ config :supavisor,
   transaction_proxy_ports:
     System.get_env("TRANSACTION_PROXY_PORTS", "12104,12105,12106,12107") |> parse_integer_list.(),
   max_pools: 10,
+  upstream_tls_hostname_check: :warn,
   subscribe_retries: System.get_env("SUBSCRIBE_RETRIES", "5") |> String.to_integer(),
   admission_retries: System.get_env("ADMISSION_RETRIES", "3") |> String.to_integer(),
   admission_backoff: System.get_env("ADMISSION_BACKOFF", "100") |> String.to_integer(),
