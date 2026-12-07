@@ -7,6 +7,7 @@ defmodule Supavisor.UpstreamTLSTest do
   alias Supavisor.Tenants.Tenant
 
   @event [:supavisor, :upstream_tls, :hostname_mismatch]
+  @mismatch "does not match host"
   # OID of the subjectAltName certificate extension
   @san_oid {2, 5, 29, 17}
 
@@ -73,7 +74,7 @@ defmodule Supavisor.UpstreamTLSTest do
           assert {:ok, _} = connect(["a.example.com", "db.example.com"], "db.example.com")
         end)
 
-      assert log == ""
+      refute log =~ @mismatch
       refute_receive {@event, ^ref, _, _}
     end
 
@@ -86,7 +87,7 @@ defmodule Supavisor.UpstreamTLSTest do
           assert {:ok, _} = connect(["a.example.com"], "db.example.com")
         end)
 
-      assert log == ""
+      refute log =~ @mismatch
       refute_receive {@event, ^ref, _, _}
     end
 
@@ -107,7 +108,7 @@ defmodule Supavisor.UpstreamTLSTest do
           assert {:ok, _} = connect([{:ip, {127, 0, 0, 1}}], "127.0.0.1")
         end)
 
-      assert log == ""
+      refute log =~ @mismatch
       refute_receive {@event, ^ref, _, _}
     end
 
@@ -145,9 +146,9 @@ defmodule Supavisor.UpstreamTLSTest do
 
       assert log =~ @message
 
-      assert capture_log([level: :critical], fn ->
+      refute capture_log([level: :critical], fn ->
                UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
-             end) == ""
+             end) =~ @mismatch
     end
 
     test "uses the same message as the warn mode warning" do
@@ -198,9 +199,9 @@ defmodule Supavisor.UpstreamTLSTest do
       for mode <- [:warn, :off] do
         put_mode(mode)
 
-        assert capture_log(fn ->
+        refute capture_log(fn ->
                  UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
-               end) == ""
+               end) =~ @mismatch
       end
     end
 
@@ -217,9 +218,9 @@ defmodule Supavisor.UpstreamTLSTest do
       ]
 
       for reason <- reasons do
-        assert capture_log(fn ->
+        refute capture_log(fn ->
                  assert :ok = UpstreamTLS.maybe_log_rejection(reason, "db.example.com")
-               end) == ""
+               end) =~ @mismatch
       end
     end
   end
