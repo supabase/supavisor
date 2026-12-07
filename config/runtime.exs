@@ -265,6 +265,8 @@ if config_env() != :test do
     prom_poll_rate: System.get_env("PROM_POLL_RATE", "15000") |> String.to_integer(),
     ena_interface: System.get_env("ENA_INTERFACE"),
     global_upstream_ca: upstream_ca,
+    upstream_tls_hostname_check:
+      System.get_env("UPSTREAM_TLS_HOSTNAME_CHECK", "warn") |> String.to_existing_atom(),
     global_downstream_cert: downstream_cert,
     global_downstream_key: downstream_key,
     global_downstream_ec_cert: downstream_ec_cert,

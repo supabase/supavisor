@@ -26,7 +26,8 @@ defmodule Supavisor.Monitoring.PromEx do
     OsMon,
     Ranch,
     Scheduler,
-    Tenant
+    Tenant,
+    UpstreamTLS
   }
 
   alias Telemetry.Metrics
@@ -88,6 +89,7 @@ defmodule Supavisor.Monitoring.PromEx do
       {Scheduler, poll_rate: poll_rate},
       {MessageQueue, poll_rate: poll_rate},
       JWTAuth,
+      UpstreamTLS,
       LoggerLines
     ] ++ ena_plugins(poll_rate)
   end
