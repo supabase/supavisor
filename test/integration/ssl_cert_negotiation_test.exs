@@ -144,6 +144,77 @@ defmodule Supavisor.Integration.SSLCertNegotiationTest do
     end
   end
 
+  describe "handshake telemetry" do
+    setup do
+      test_pid = self()
+      ref = make_ref()
+      handler_id = {__MODULE__, ref}
+
+      :telemetry.attach(
+        handler_id,
+        [:supavisor, :client, :tls, :handshake],
+        fn _event, measurements, metadata, _config ->
+          send(test_pid, {ref, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      %{ref: ref}
+    end
+
+    test "tags a TLS 1.3 handshake with the selected group", %{ref: ref} do
+      {:ok, _} =
+        ssl_upgrade(
+          versions: [:"tlsv1.3"],
+          ciphers: [%{key_exchange: :any, cipher: :aes_128_gcm, mac: :aead, prf: :sha256}],
+          supported_groups: [:x25519],
+          verify: :verify_none
+        )
+
+      assert_receive {^ref, %{},
+                      %{
+                        version: :"tlsv1.3",
+                        cipher_suite: "TLS_AES_128_GCM_SHA256",
+                        group: :x25519
+                      }}
+    end
+
+    test "tags a TLS 1.2 ECDHE handshake with the curve", %{ref: ref} do
+      {:ok, _} =
+        ssl_upgrade(
+          versions: [:"tlsv1.2"],
+          ciphers: [{:ecdhe_ecdsa, :aes_256_gcm, :aead, :sha384}],
+          eccs: [:secp384r1],
+          verify: :verify_none
+        )
+
+      assert_receive {^ref, %{},
+                      %{
+                        version: :"tlsv1.2",
+                        cipher_suite: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                        group: :secp384r1
+                      }}
+    end
+
+    test "tags a TLS 1.2 handshake without ECDHE with no group", %{ref: ref} do
+      {:ok, _} =
+        ssl_upgrade(
+          versions: [:"tlsv1.2"],
+          ciphers: [{:dhe_rsa, :aes_128_gcm, :aead, :sha256}],
+          verify: :verify_none
+        )
+
+      assert_receive {^ref, %{},
+                      %{
+                        version: :"tlsv1.2",
+                        cipher_suite: "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+                        group: :none
+                      }}
+    end
+  end
+
   defp connect_with_ciphers(type) do
     ciphers = if type == :rsa, do: @rsa_ciphers, else: @ecdsa_ciphers
 
