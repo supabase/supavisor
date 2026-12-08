@@ -251,6 +251,15 @@ if config_env() != :test do
       }
     end
 
+  upstream_tls_hostname_check =
+    case System.get_env("UPSTREAM_TLS_HOSTNAME_CHECK", "warn") do
+      mode when mode in ["off", "warn", "enforce"] ->
+        String.to_atom(mode)
+
+      other ->
+        raise "UPSTREAM_TLS_HOSTNAME_CHECK must be one of off, warn, enforce, got: #{inspect(other)}"
+    end
+
   api_jwt_hmac_disabled = Supavisor.Helpers.get_env_bool("API_JWT_HMAC_DISABLED", false)
 
   if api_jwt_hmac_disabled and is_nil(api_jwks_config) do
@@ -285,6 +294,7 @@ if config_env() != :test do
     prom_poll_rate: System.get_env("PROM_POLL_RATE", "15000") |> String.to_integer(),
     ena_interface: System.get_env("ENA_INTERFACE"),
     global_upstream_ca: upstream_ca,
+    upstream_tls_hostname_check: upstream_tls_hostname_check,
     global_downstream_cert: downstream_cert,
     global_downstream_key: downstream_key,
     global_downstream_ec_cert: downstream_ec_cert,
