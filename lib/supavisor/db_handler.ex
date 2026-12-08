@@ -37,6 +37,7 @@ defmodule Supavisor.DbHandler do
   alias Supavisor.Secrets.PasswordSecrets
   alias Supavisor.Protocol.{PreparedStatements, StartupOptions}
   alias Supavisor.Protocol.PreparedStatements.BackendStorage
+  alias Supavisor.UpstreamTLS
 
   alias Supavisor.{
     ClientHandler,
@@ -353,6 +354,9 @@ defmodule Supavisor.DbHandler do
 
           {:error, reason} ->
             Logger.error("DbHandler: Handshake error #{inspect(reason)}")
+
+            UpstreamTLS.maybe_log_rejection(reason, sni(conn_params), host: conn_params.host)
+
             handle_connection_failure(reason, data)
         end
 
@@ -871,23 +875,7 @@ defmodule Supavisor.DbHandler do
   @spec ssl_connect(Supavisor.tcp_sock(), ConnectionParameters.t(), pos_integer) ::
           {:ok, Supavisor.ssl_sock()} | {:error, term}
   defp ssl_connect({:gen_tcp, sock}, conn_params, timeout \\ 5000) do
-    opts =
-      case conn_params.upstream_verify do
-        :peer ->
-          [
-            verify: :verify_peer,
-            cacerts: [conn_params.upstream_tls_ca],
-            # unclear behavior on pg14
-            server_name_indication: conn_params.sni_hostname || conn_params.host,
-            customize_hostname_check: [{:match_fun, fn _, _ -> true end}],
-            receiver_spawn_opts: [min_heap_size: 2048]
-          ]
-
-        verify when verify in [:none, nil] ->
-          [verify: :verify_none, receiver_spawn_opts: [min_heap_size: 2048]]
-      end
-
-    case :ssl.connect(sock, opts, timeout) do
+    case :ssl.connect(sock, ssl_options(conn_params), timeout) do
       {:ok, ssl_sock} ->
         {:ok, {:ssl, ssl_sock}}
 
@@ -895,6 +883,26 @@ defmodule Supavisor.DbHandler do
         {:error, reason}
     end
   end
+
+  @doc false
+  @spec ssl_options(ConnectionParameters.t()) :: keyword()
+  def ssl_options(conn_params) do
+    case conn_params.upstream_verify do
+      :peer ->
+        [
+          verify: :verify_peer,
+          cacerts: [conn_params.upstream_tls_ca],
+          server_name_indication: sni(conn_params),
+          receiver_spawn_opts: [min_heap_size: 2048]
+        ] ++ UpstreamTLS.ssl_opts(sni(conn_params), host: conn_params.host)
+
+      verify when verify in [:none, nil] ->
+        [verify: :verify_none, receiver_spawn_opts: [min_heap_size: 2048]]
+    end
+  end
+
+  defp sni(conn_params),
+    do: UpstreamTLS.reference_host(conn_params.sni_hostname, conn_params.host)
 
   @spec send_startup(Supavisor.sock(), ConnectionParameters.t(), String.t() | nil, map()) ::
           :ok | {:error, term}

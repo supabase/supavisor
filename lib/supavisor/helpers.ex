@@ -29,23 +29,9 @@ defmodule Supavisor.Helpers do
   def check_creds_get_ver(_), do: {:ok, nil}
 
   def do_check_creds_get_ver(params) do
-    upstream_verify =
-      if params["upstream_verify"] == "peer", do: :peer, else: nil
-
     Enum.reduce_while(params["users"], {nil, nil}, fn user, _ ->
       upstream_ssl = !!params["upstream_ssl"]
-
-      ssl_opts =
-        if upstream_ssl and upstream_verify == :peer do
-          [
-            verify: :verify_peer,
-            cacerts: [upstream_cert(params["upstream_tls_ca"])],
-            server_name_indication: String.to_charlist(params["db_host"]),
-            customize_hostname_check: [{:match_fun, fn _, _ -> true end}]
-          ]
-        else
-          [verify: :verify_none]
-        end
+      ssl_opts = upstream_ssl_opts(params)
 
       {:ok, conn} =
         Postgrex.start_link(
@@ -189,6 +175,22 @@ defmodule Supavisor.Helpers do
           [cert] -> {:ok, cert}
           _ -> {:error, :invalid_certificate}
         end
+    end
+  end
+
+  @doc false
+  @spec upstream_ssl_opts(map()) :: keyword()
+  def upstream_ssl_opts(params) do
+    if params["upstream_ssl"] && params["upstream_verify"] == "peer" do
+      sni = Supavisor.UpstreamTLS.reference_host(params["sni_hostname"], params["db_host"])
+
+      [
+        verify: :verify_peer,
+        cacerts: [upstream_cert(params["upstream_tls_ca"])],
+        server_name_indication: sni
+      ] ++ Supavisor.UpstreamTLS.ssl_opts(sni, host: params["db_host"])
+    else
+      [verify: :verify_none]
     end
   end
 
