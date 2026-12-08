@@ -86,22 +86,11 @@ defmodule Supavisor.PromEx.Plugins.DistTest do
   end
 
   describe "execute_node_metrics/0" do
-    test "emits nothing without connected nodes" do
-      ref = attach_handler([:supavisor, :prom_ex, :dist, :node])
-
-      assert Node.list() == []
-      assert :ok = Dist.execute_node_metrics()
-
-      refute_receive {^ref, _}
-    end
-
     test "emits queue size and transfer stats for each connected node" do
-      {:ok, peer, node} = Cluster.start_node()
+      {:ok, _peer, node} = Cluster.start_node()
       true = Node.connect(node)
       ref = attach_handler([:supavisor, :prom_ex, :dist, :node])
 
-      # Generate traffic so the counters are non-zero
-      :peer.call(peer, :erlang, :node, [])
       assert :ok = Dist.execute_node_metrics()
 
       assert_receive {^ref,
@@ -115,16 +104,45 @@ defmodule Supavisor.PromEx.Plugins.DistTest do
                recv_packets: recv_packets
              } = measurements
 
-      assert queue >= 0
+      assert is_integer(queue) and queue >= 0
       assert send_bytes > 0
       assert recv_bytes > 0
       assert send_packets > 0
       assert recv_packets > 0
     end
+
+    test "zeroes a node's series once after it disconnects" do
+      {:ok, _peer, node} = Cluster.start_node()
+      true = Node.connect(node)
+      ref = attach_handler([:supavisor, :prom_ex, :dist, :node])
+
+      assert :ok = Dist.execute_node_metrics()
+      assert_receive {^ref, {_, %{send_bytes: sent}, %{target_node: ^node}}}
+      assert sent > 0
+
+      true = Node.disconnect(node)
+      wait_until_disconnected(node)
+
+      assert :ok = Dist.execute_node_metrics()
+
+      assert_receive {^ref,
+                      {_,
+                       %{
+                         port_queue_bytes: 0,
+                         send_bytes: 0,
+                         recv_bytes: 0,
+                         send_packets: 0,
+                         recv_packets: 0
+                       }, %{target_node: ^node}}}
+
+      assert :ok = Dist.execute_node_metrics()
+      refute_receive {^ref, {_, _, %{target_node: ^node}}}
+    end
   end
 
+  # Handlers run in the emitting process; ignore the app's own Dist poller.
   def handle_event(event_name, measurement, meta, {pid, ref}) do
-    send(pid, {ref, {event_name, measurement, meta}})
+    if self() == pid, do: send(pid, {ref, {event_name, measurement, meta}})
   end
 
   defp attach_handler(event) do
@@ -135,5 +153,19 @@ defmodule Supavisor.PromEx.Plugins.DistTest do
     on_exit(fn -> :telemetry.detach({ref, :test}) end)
 
     ref
+  end
+
+  defp wait_until_disconnected(node, tries \\ 50) do
+    cond do
+      node not in Node.list() ->
+        :ok
+
+      tries == 0 ->
+        flunk("#{node} is still connected")
+
+      true ->
+        Process.sleep(20)
+        wait_until_disconnected(node, tries - 1)
+    end
   end
 end

@@ -3,6 +3,18 @@ defmodule Supavisor.ErlSysMonTest do
   import ExUnit.CaptureLog
   alias Supavisor.ErlSysMon
 
+  # ErlSysMon takes over the global system monitor; put it back so the app's own keeps working.
+  setup do
+    previous = :erlang.system_monitor()
+
+    on_exit(fn ->
+      case previous do
+        {pid, opts} -> if Process.alive?(pid), do: :erlang.system_monitor(pid, opts)
+        :undefined -> :erlang.system_monitor(:undefined)
+      end
+    end)
+  end
+
   test "starts and configures monitor with custom name" do
     assert {:ok, pid} = ErlSysMon.start_link(name: __MODULE__)
     assert Process.whereis(__MODULE__) == pid

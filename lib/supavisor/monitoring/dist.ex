@@ -5,6 +5,17 @@ defmodule Supavisor.PromEx.Plugins.Dist do
 
   use PromEx.Plugin
 
+  require Logger
+
+  @state_key {__MODULE__, :nodes}
+  @zero_stats %{
+    port_queue_bytes: 0,
+    send_bytes: 0,
+    recv_bytes: 0,
+    send_packets: 0,
+    recv_packets: 0
+  }
+
   @event_node [:supavisor, :prom_ex, :dist, :node]
   @event_buf [:supavisor, :prom_ex, :dist]
   @event_busy [:supavisor, :prom_ex, :dist, :busy]
@@ -97,11 +108,39 @@ defmodule Supavisor.PromEx.Plugins.Dist do
     )
   end
 
+  # Peep never expires series, so a node that left would keep its last values (e.g. a frozen
+  # queue size). Zero them once on departure. State lives in the poller process.
   @spec execute_node_metrics() :: :ok
   def execute_node_metrics do
-    Enum.each(node_stats(), fn {node, stats} ->
-      :telemetry.execute(@event_node, stats, %{target_node: node})
-    end)
+    readings = node_stats()
+    reported = for {node, {:ok, stats}} <- readings, into: %{}, do: {node, stats}
+    skipped = for {node, :error} <- readings, do: node
+
+    %{reported: previous, warned: warned} =
+      Process.get(@state_key, %{reported: MapSet.new(), warned: MapSet.new()})
+
+    Enum.each(reported, fn {node, stats} -> emit_node(node, stats) end)
+
+    previous
+    |> MapSet.difference(MapSet.new(Map.keys(reported)))
+    |> Enum.each(&emit_node(&1, @zero_stats))
+
+    skipped
+    |> Enum.reject(&MapSet.member?(warned, &1))
+    |> Enum.each(&log_skipped/1)
+
+    Process.put(@state_key, %{
+      reported: MapSet.new(Map.keys(reported)),
+      warned: MapSet.new(skipped)
+    })
+
+    :ok
+  end
+
+  defp emit_node(node, stats), do: :telemetry.execute(@event_node, stats, %{target_node: node})
+
+  defp log_skipped(node) do
+    Logger.info("Dist metrics: no port-based dist controller for #{node} (TLS dist?), skipping")
   end
 
   @doc "Records a process being suspended by a busy distribution port."
@@ -127,17 +166,16 @@ defmodule Supavisor.PromEx.Plugins.Dist do
 
   @doc """
   Stats per connected node. Only connections whose controller is a port (inet_tcp dist)
-  are reported; others (e.g. TLS dist) are skipped.
+  can be read; others (e.g. TLS dist) are `:error`.
   """
-  @spec node_stats() :: [{node(), node_stats()}]
+  @spec node_stats() :: [{node(), {:ok, node_stats()} | :error}]
   def node_stats do
-    Enum.flat_map(Node.list(), fn node ->
+    Enum.map(Node.list(), fn node ->
       with {:ok, info} <- :net_kernel.node_info(node),
-           {:ok, port} <- controller_port(info[:owner]),
-           {:ok, stats} <- port_stats(port) do
-        [{node, stats}]
+           {:ok, port} <- controller_port(info[:owner]) do
+        {node, port_stats(port)}
       else
-        _ -> []
+        _ -> {node, :error}
       end
     end)
   end
