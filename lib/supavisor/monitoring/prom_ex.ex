@@ -18,6 +18,7 @@ defmodule Supavisor.Monitoring.PromEx do
   alias Supavisor.PromEx.Plugins.{
     CGroup,
     Cluster,
+    Dist,
     Ena,
     LoggerLines,
     MessageQueue,
@@ -84,6 +85,7 @@ defmodule Supavisor.Monitoring.PromEx do
       {CGroup, poll_rate: poll_rate},
       {Tenant, poll_rate: poll_rate},
       {Cluster, poll_rate: poll_rate},
+      {Dist, poll_rate: poll_rate},
       {Scheduler, poll_rate: poll_rate},
       {MessageQueue, poll_rate: poll_rate},
       LoggerLines
