@@ -50,7 +50,14 @@ defmodule Supavisor.UpstreamTLS do
         []
 
       :warn ->
-        [customize_hostname_check: [fail_callback: &report_mismatch(&1, host, metadata)]]
+        # The callback runs in the `:ssl` process, so capture the metadata here.
+        log_metadata = Keyword.merge(Logger.metadata(), metadata)
+
+        [
+          customize_hostname_check: [
+            fail_callback: &report_mismatch(&1, host, metadata, log_metadata)
+          ]
+        ]
 
       :off ->
         [customize_hostname_check: [match_fun: fn _, _ -> true end]]
@@ -69,9 +76,9 @@ defmodule Supavisor.UpstreamTLS do
   # certificate and stops the check at once, so no further names are tried and
   # the callback isn't called again. That is what makes this report at most
   # once per handshake, and what keeps the connection open in `:warn` mode.
-  defp report_mismatch(cert, host, metadata) do
+  defp report_mismatch(cert, host, metadata, log_metadata) do
     if not :public_key.pkix_verify_hostname(cert, [reference_id(host)]) do
-      Logger.warning(mismatch_message(host), metadata)
+      Logger.warning(mismatch_message(host), log_metadata)
 
       :telemetry.execute(
         [:supavisor, :upstream_tls, :hostname_mismatch],

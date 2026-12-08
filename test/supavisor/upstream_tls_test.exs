@@ -50,6 +50,20 @@ defmodule Supavisor.UpstreamTLSTest do
   end
 
   describe "ssl_opts/2 with a DNS name host" do
+    test "warn mode logs with the caller's logger metadata" do
+      put_mode(:warn)
+      Logger.metadata(project: "proj", user: "usr")
+
+      log =
+        capture_log([metadata: [:project, :user]], fn ->
+          assert {:ok, _} = connect(["a.example.com"], "db.example.com")
+        end)
+
+      assert log =~ "project=proj"
+      assert log =~ "user=usr"
+      assert log =~ @mismatch
+    end
+
     test "warn mode keeps the connection and reports a mismatch once" do
       put_mode(:warn)
       ref = :telemetry_test.attach_event_handlers(self(), [@event])
