@@ -21,6 +21,9 @@ defmodule Supavisor.Errors.WrongPasswordError do
   end
 
   @impl Supavisor.Error
+  def response_delay(_), do: Supavisor.Error.long_response_delay()
+
+  @impl Supavisor.Error
   # Use the plain message without the error code prefix to match
   # the standard PostgreSQL authentication error format on the wire.
   def postgres_error(%{user: user}) do
@@ -30,4 +33,7 @@ defmodule Supavisor.Errors.WrongPasswordError do
       "password authentication failed for user \"#{user}\""
     )
   end
+
+  @impl Supavisor.Error
+  def fault(_), do: :user
 end

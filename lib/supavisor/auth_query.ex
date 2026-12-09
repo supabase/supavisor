@@ -8,6 +8,9 @@ defmodule Supavisor.AuthQuery do
   alias Supavisor.Helpers
   alias Supavisor.Secrets.{ManagerSecrets, SASLSecrets}
   alias Supavisor.Tenants.Tenant
+  alias Supavisor.UpstreamTLS
+
+  @max_scram_iterations Helpers.max_scram_iterations()
 
   @doc """
   Starts and links a Postgrex connection configured for auth-query use.
@@ -126,6 +129,7 @@ defmodule Supavisor.AuthQuery do
     # <digest>$<iteration>:<salt>$<stored_key>:<server_key>
     with [_, digest, iterations, salt, stored_key, server_key] <-
            Regex.run(~r/^(.+)\$(\d+):(.+)\$(.+):(.+)$/, secret),
+         {:ok, iterations} <- validate_iterations(String.to_integer(iterations)),
          {:ok, decoded_stored_key} <- Base.decode64(stored_key),
          {:ok, decoded_server_key} <- Base.decode64(server_key),
          {:ok, decoded_salt} <- Base.decode64(salt) do
@@ -133,12 +137,13 @@ defmodule Supavisor.AuthQuery do
        %SASLSecrets{
          user: user,
          digest: digest,
-         iterations: String.to_integer(iterations),
+         iterations: iterations,
          salt: decoded_salt,
          stored_key: decoded_stored_key,
          server_key: decoded_server_key
        }}
     else
+      {:error, %AuthQueryError{}} = error -> error
       _ -> {:error, %AuthQueryError{reason: :parse_error}}
     end
   end
@@ -153,18 +158,37 @@ defmodule Supavisor.AuthQuery do
 
   ## Private
 
-  defp build_ssl_options(%Tenant{upstream_ssl: true, upstream_verify: :peer} = tenant) do
-    sni = tenant.sni_hostname || tenant.db_host
+  defp validate_iterations(iterations) when iterations > @max_scram_iterations do
+    {:error,
+     %AuthQueryError{
+       reason: :too_many_iterations,
+       details: "#{iterations} exceeds the maximum of #{@max_scram_iterations}"
+     }}
+  end
+
+  defp validate_iterations(iterations) when iterations < 1 do
+    {:error,
+     %AuthQueryError{
+       reason: :too_few_iterations,
+       details: "#{iterations} is below the minimum of 1"
+     }}
+  end
+
+  defp validate_iterations(iterations), do: {:ok, iterations}
+
+  @doc false
+  @spec build_ssl_options(Tenant.t()) :: keyword()
+  def build_ssl_options(%Tenant{upstream_ssl: true, upstream_verify: :peer} = tenant) do
+    sni = UpstreamTLS.reference_host(tenant.sni_hostname, tenant.db_host)
 
     [
       verify: :verify_peer,
       cacerts: [Helpers.upstream_cert(tenant.upstream_tls_ca)],
-      server_name_indication: String.to_charlist(sni),
-      customize_hostname_check: [{:match_fun, fn _, _ -> true end}]
-    ]
+      server_name_indication: sni
+    ] ++ UpstreamTLS.ssl_opts(sni, host: tenant.db_host)
   end
 
-  defp build_ssl_options(_tenant) do
+  def build_ssl_options(_tenant) do
     [verify: :verify_none]
   end
 end

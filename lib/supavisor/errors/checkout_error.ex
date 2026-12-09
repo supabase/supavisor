@@ -1,13 +1,16 @@
 defmodule Supavisor.Errors.CheckoutError do
   @moduledoc """
   Returned when checking out a DbHandler fails, includes a postgres error explaining the reason
+
+  `relayed` is true when the error came from the pool node, which already recorded it.
   """
 
-  use Supavisor.Error, [:pid, :postgres_error, code: "ECHECKOUTFAILED"]
+  use Supavisor.Error, [:pid, :postgres_error, relayed: false, code: "ECHECKOUTFAILED"]
 
   @type t() :: %__MODULE__{
           pid: pid(),
           postgres_error: map(),
+          relayed: boolean(),
           code: binary()
         }
 

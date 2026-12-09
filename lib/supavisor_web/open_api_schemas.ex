@@ -387,6 +387,82 @@ defmodule SupavisorWeb.OpenApiSchemas do
     def params, do: {"Clear Network Ban Params", "application/json", __MODULE__}
   end
 
+  defmodule RebalanceParams do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        dry_run: %Schema{
+          type: :boolean,
+          description: "Only list the pools that would be moved",
+          default: false
+        },
+        max_concurrency: %Schema{
+          type: :integer,
+          minimum: 1,
+          description: "Pools stopped at the same time on each node",
+          default: 100
+        }
+      },
+      example: %{dry_run: true, max_concurrency: 100}
+    })
+
+    def params, do: {"Rebalance Params", "application/json", __MODULE__}
+  end
+
+  defmodule RebalanceMove do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        tenant: %Schema{type: :string, description: "External ID"},
+        user: %Schema{type: :string, description: "Database user"},
+        mode: %Schema{type: :string, description: "Pooling mode"},
+        database: %Schema{type: :string, description: "Database name"},
+        from_node: %Schema{type: :string, description: "Node the pool is moved from"},
+        to_node: %Schema{type: :string, description: "Node the pool is moved to"}
+      },
+      required: [:tenant, :user, :mode, :database, :from_node, :to_node]
+    })
+  end
+
+  defmodule Rebalance do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        moves: %Schema{type: :array, items: RebalanceMove},
+        errors: %Schema{
+          type: :object,
+          additionalProperties: %Schema{type: :string},
+          description: "Nodes that failed to rebalance, with the error"
+        }
+      },
+      required: [:moves, :errors],
+      example: %{
+        moves: [
+          %{
+            tenant: "dev_tenant",
+            user: "postgres",
+            mode: "transaction",
+            database: "postgres",
+            from_node: "supavisor@10.0.0.1",
+            to_node: "supavisor@10.0.0.2"
+          }
+        ],
+        errors: %{}
+      }
+    })
+
+    def response, do: {"Rebalance Response", "application/json", __MODULE__}
+  end
+
   defmodule ToggleTenantBan do
     @moduledoc false
     require OpenApiSpex
@@ -417,5 +493,223 @@ defmodule SupavisorWeb.OpenApiSchemas do
     })
 
     def params, do: {"ToggleTenant Ban Params", "application/json", __MODULE__}
+  end
+
+  defmodule PoolId do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      description: "Identifies a single pool",
+      properties: %{
+        type: %Schema{type: :string, enum: ["single", "cluster"]},
+        tenant: %Schema{type: :string, description: "External ID"},
+        user: %Schema{type: :string, description: "Database user"},
+        mode: %Schema{
+          type: :string,
+          enum: ["transaction", "session"],
+          description: "Pooling mode"
+        },
+        db: %Schema{type: :string, description: "Database name"},
+        search_path: %Schema{type: :string, nullable: true},
+        upstream_tls: %Schema{type: :boolean}
+      },
+      required: [:type, :tenant, :user, :mode, :db, :upstream_tls]
+    })
+  end
+
+  defmodule PoolConnections do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      description: "Open database connection counts",
+      properties: %{
+        idle: %Schema{type: :integer},
+        checked_out: %Schema{type: :integer}
+      },
+      required: [:idle, :checked_out]
+    })
+  end
+
+  defmodule Pool do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        id: PoolId,
+        pid: %Schema{type: :string, description: "Opaque handle of the pool supervisor's pid"},
+        pid_label: %Schema{
+          type: :string,
+          description: "The supervisor's pid as printed on its node, for display"
+        },
+        status: %Schema{type: :string, enum: ["active", "shutting_down"]},
+        node: %Schema{type: :string, description: "Node the pool runs on"},
+        db_host: %Schema{type: :string, nullable: true, description: "Database host"},
+        db_port: %Schema{type: :integer, nullable: true, description: "Database port"},
+        clients: %Schema{type: :integer, nullable: true, description: "Connected clients"},
+        db_connections: %Schema{allOf: [PoolConnections], nullable: true}
+      },
+      required: [:id, :pid, :pid_label, :status, :node]
+    })
+  end
+
+  defmodule PoolList do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        pools: %Schema{type: :array, items: Pool},
+        errors: %Schema{
+          type: :object,
+          additionalProperties: %Schema{type: :string},
+          description: "Nodes that did not report, with a reason"
+        }
+      },
+      required: [:pools, :errors],
+      example: %{
+        pools: [
+          %{
+            id: %{
+              type: "single",
+              tenant: "dev_tenant",
+              user: "postgres",
+              mode: "transaction",
+              db: "postgres",
+              search_path: nil,
+              upstream_tls: false
+            },
+            pid: "g1h3EXN1cGF2aXNvckAxMC4wLjAuMQAAAyIAAAAAas-KDQ",
+            pid_label: "#PID<0.1234.0>",
+            status: "active",
+            node: "supavisor@10.0.0.1",
+            db_host: "localhost",
+            db_port: 6432,
+            clients: 3,
+            db_connections: %{idle: 1, checked_out: 2}
+          }
+        ],
+        errors: %{}
+      }
+    })
+
+    def response, do: {"Pool List", "application/json", __MODULE__}
+  end
+
+  defmodule StopPoolParams do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        pid: %Schema{type: :string, description: "The pool's `pid` from the pool list"},
+        timeout: %Schema{
+          type: :integer,
+          minimum: 1,
+          maximum: 60_000,
+          description:
+            "Milliseconds to wait for the pool to stop; past it, it keeps stopping in the background",
+          default: 15_000
+        }
+      },
+      required: [:pid],
+      example: %{pid: "g1h3EXN1cGF2aXNvckAxMC4wLjAuMQAAAyIAAAAAas-KDQ", timeout: 15_000}
+    })
+
+    def params, do: {"Stop Pool Params", "application/json", __MODULE__, required: true}
+  end
+
+  defmodule ClusterNode do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        node: %Schema{type: :string, description: "Full node name"},
+        host: %Schema{type: :string, description: "Host part of the node name"},
+        uptime_ms: %Schema{
+          type: :integer,
+          description: "Milliseconds since the node started"
+        },
+        version: %Schema{type: :string, description: "Application version"},
+        boot_id: %Schema{
+          type: :string,
+          description: "Id of this start of the node, which changes every time it starts"
+        },
+        health: %Schema{
+          type: :object,
+          properties: %{
+            status: %Schema{type: :string, enum: ["healthy", "unhealthy"]},
+            failed_checks: %Schema{type: :array, items: %Schema{type: :string}}
+          },
+          required: [:status, :failed_checks]
+        }
+      },
+      required: [:node, :host, :uptime_ms, :version, :boot_id, :health]
+    })
+  end
+
+  defmodule NodeShutdown do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        node: %Schema{type: :string, description: "Full node name"},
+        boot_id: %Schema{
+          type: :string,
+          description: "Id of the start of the node being shut down"
+        }
+      },
+      required: [:node, :boot_id],
+      example: %{
+        node: "supavisor@10.0.0.1",
+        boot_id: "7b0d3c1e-5a47-4a0b-9d2f-0f4e2b8c6a11"
+      }
+    })
+
+    def response, do: {"Shutdown initiated", "application/json", __MODULE__}
+  end
+
+  defmodule NodeList do
+    @moduledoc false
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :object,
+      properties: %{
+        nodes: %Schema{type: :array, items: ClusterNode},
+        errors: %Schema{
+          type: :object,
+          additionalProperties: %Schema{type: :string},
+          description: "Nodes that did not report, with a reason"
+        }
+      },
+      required: [:nodes, :errors],
+      example: %{
+        nodes: [
+          %{
+            node: "supavisor@10.0.0.1",
+            host: "10.0.0.1",
+            uptime_ms: 86_400_000,
+            version: "2.11.0",
+            boot_id: "7b0d3c1e-5a47-4a0b-9d2f-0f4e2b8c6a11",
+            health: %{status: "healthy", failed_checks: []}
+          }
+        ],
+        errors: %{}
+      }
+    })
+
+    def response, do: {"Node List", "application/json", __MODULE__}
   end
 end

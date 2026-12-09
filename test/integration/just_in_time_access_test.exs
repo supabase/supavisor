@@ -5,7 +5,7 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
   require Logger
   alias Ecto.Adapters.SQL.Sandbox
   alias Postgrex, as: P
-  alias Supavisor.Support.Cluster
+  alias Supavisor.Support.{Cluster, SSLHelper}
 
   @moduletag integration_docker: true
 
@@ -14,10 +14,10 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
     cert_path = Path.join(cert_dir, "server.crt")
     key_path = Path.join(cert_dir, "server.key")
 
-    prev_cert = Application.get_env(:supavisor, :global_downstream_cert)
-    prev_key = Application.get_env(:supavisor, :global_downstream_key)
-    Application.put_env(:supavisor, :global_downstream_cert, cert_path)
-    Application.put_env(:supavisor, :global_downstream_key, key_path)
+    SSLHelper.put_env_with_restore(
+      global_downstream_cert: cert_path,
+      global_downstream_key: key_path
+    )
 
     db_conf =
       :supavisor
@@ -29,11 +29,7 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
       |> Keyword.put(:password, "postgres")
 
     # Add a small delay between tests to allow connections to clean up
-    on_exit(fn ->
-      Application.put_env(:supavisor, :global_downstream_cert, prev_cert)
-      Application.put_env(:supavisor, :global_downstream_key, prev_key)
-      Process.sleep(100)
-    end)
+    on_exit(fn -> Process.sleep(100) end)
 
     %{db_conf: db_conf}
   end
@@ -60,9 +56,9 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
         auth_query: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$1",
         default_parameter_status: %{"server_version" => "15.0"},
         upstream_tls_ca: ca_der,
-        upstream_ssl: true,
-        upstream_verify: :peer,
-        enforce_ssl: false,
+        upstream_ssl: Keyword.get(opts, :upstream_ssl, true),
+        upstream_verify: Keyword.get(opts, :upstream_verify, :peer),
+        enforce_ssl: Keyword.get(opts, :enforce_ssl, false),
         availability_zone: Keyword.get(opts, :availability_zone),
         use_jit: true,
         jit_api_url: "http://localhost:8080/projects/odvmrtdcoyfyvfrdxzsj/database/jit",
@@ -350,6 +346,27 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
                ssl: false,
                jit: true
              )
+  end
+
+  test "jit over client tls connects when tenant has ssl disabled and no verify", %{
+    db_conf: db_conf
+  } do
+    # Regression: a JIT tenant that has not configured upstream SSL leaves
+    # upstream_verify as nil. With `options jit=true` and a TLS client
+    # connection, upstream_tls/2 follows the client's SSL status, so the db
+    # handler opens an upstream TLS connection while upstream_verify is nil.
+    # ssl_connect/3 used to only match :peer/:none and crashed with a
+    # CaseClauseError on nil; nil must be treated as verify_none.
+    {tenant_id, ca_cert} =
+      setup_tenant(db_conf, upstream_ssl: false, upstream_verify: nil, enforce_ssl: false)
+
+    assert {:ok, pid} =
+             single_connection(db_conf, tenant_id, ca_cert,
+               password: "sbp_04fee3d26b63d9a3557c72a1b9902cbb8412c836",
+               jit: true
+             )
+
+    assert {:ok, %P.Result{}} = SingleConnection.query(pid, "SELECT 1")
   end
 
   test "jit successful authentication via proxy node", %{db_conf: db_conf} do

@@ -13,6 +13,8 @@ defmodule Supavisor.Errors.AuthQueryError do
           | :unsupported_secret_format
           | :parse_error
           | :md5_not_supported
+          | :too_many_iterations
+          | :too_few_iterations
           | :connection_failed
           | :timeout
 
@@ -40,6 +42,10 @@ defmodule Supavisor.Errors.AuthQueryError do
   def error_message(%{reason: :md5_not_supported}),
     do: "MD5 secrets are not supported for auth_query, use require_user instead"
 
+  def error_message(%{reason: reason, details: details})
+      when reason in [:too_many_iterations, :too_few_iterations],
+      do: "SCRAM secret iteration count #{details}"
+
   def error_message(%{reason: :connection_failed, details: details}),
     do: "auth_query connection failed: #{details}"
 
@@ -48,6 +54,29 @@ defmodule Supavisor.Errors.AuthQueryError do
 
   def error_message(%{reason: :timeout}),
     do: "auth_query secret check timed out"
+
+  @impl Supavisor.Error
+  def fault(%{reason: :query_failed, details: %Postgrex.Error{}}), do: :user
+  def fault(%{reason: :query_failed}), do: :database
+  def fault(%{reason: :connection_failed}), do: :database
+
+  def fault(%{reason: reason})
+      when reason in [
+             :no_auth_query,
+             :user_not_found,
+             :wrong_format,
+             :unsupported_secret_format,
+             :parse_error,
+             :md5_not_supported,
+             :too_many_iterations,
+             :too_few_iterations
+           ],
+      do: :user
+
+  def fault(_), do: :supavisor
+
+  @impl Supavisor.Error
+  def response_delay(_), do: Supavisor.Error.long_response_delay()
 
   defp humanize(%DBConnection.ConnectionError{reason: :queue_timeout}),
     do: "connection to database not available"

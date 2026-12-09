@@ -28,26 +28,25 @@ defmodule Supavisor.DbHandler do
 
   require Logger
   require Supavisor
-  require Supavisor.Protocol.BackendMessageHandler, as: BackendMessageHandler
   require Supavisor.Protocol.Server, as: Server
-  require Supavisor.Protocol.MessageStreamer, as: MessageStreamer
 
   alias Supavisor.ConnectionParameters
   alias Supavisor.Errors.CheckoutError
   alias Supavisor.Errors.CheckoutTimeoutError
+  alias Supavisor.Errors.ClientSocketClosedError
   alias Supavisor.Errors.DbHandlerExitedError
   alias Supavisor.Secrets.PasswordSecrets
   alias Supavisor.Protocol.{PreparedStatements, StartupOptions}
   alias Supavisor.Protocol.PreparedStatements.BackendStorage
+  alias Supavisor.UpstreamTLS
 
   alias Supavisor.{
     ClientHandler,
     HandlerHelpers,
     Helpers,
     Monitoring.Telem,
-    Protocol.BackendMessageHandler,
+    Protocol.BackendConnection,
     Protocol.Debug,
-    Protocol.MessageStreamer,
     Protocol.Server
   }
 
@@ -64,7 +63,6 @@ defmodule Supavisor.DbHandler do
   @sock_closed [:tcp_closed, :ssl_closed]
   @proto [:tcp, :ssl]
   @switch_active_count Application.compile_env(:supavisor, :switch_active_count)
-  @cleanup_buffer_limit 65_536
   @connect_cooldown_ms 2_500
   @authentication_timeout_ms 15_000
   @tls_send_chunk_size 8192
@@ -109,24 +107,49 @@ defmodule Supavisor.DbHandler do
     :gen_statem.call(pid, {:checkout, sock, caller}, timeout)
   catch
     :exit, {:timeout, _} ->
-      {:error, %CheckoutTimeoutError{mode: mode, timeout_ms: timeout}}
+      {:error, %CheckoutTimeoutError{mode: mode, timeout_ms: timeout, reason: :unresponsive}}
 
     :exit, {reason, _} ->
       {:error, %DbHandlerExitedError{pid: pid, reason: reason}}
   end
 
   @doc """
-  Tells the DbHandler how many more ReadyForQuery messages to expect for the batch being forwarded.
+  Tells the DbHandler which frontend messages write `write_seq` forwards, in order, so it can
+  tell when the backend has processed all of them.
 
-  The ClientHandler should send this *before* forwarding the messages that produce them,
-  so the count reaches the DbHandler before the responses do.
+  The ClientHandler should send this *before* forwarding the messages, so it reaches the
+  DbHandler before the responses do.
   """
-  @spec expect_ready_for_query(pid(), pos_integer()) :: :ok
-  def expect_ready_for_query(pid, count),
-    do: :gen_statem.cast(pid, {:expect_ready_for_query, count})
+  @spec expect_messages(pid(), pos_integer(), [BackendConnection.write_tag()]) :: :ok
+  def expect_messages(pid, write_seq, tags),
+    do: :gen_statem.cast(pid, {:expect_messages, write_seq, tags})
 
   @doc """
-  Attempts to clean up session state by sending DISCARD ALL to the database.
+  Detaches the DbHandler from the ClientHandler, in transaction mode, once the ClientHandler
+  confirmed nothing was forwarded after write `write_seq`.
+
+  Returns `:ok` once the DbHandler is idle. Only then may the ClientHandler check it back
+  into the pool. On error, the DbHandler is stopping and must not be checked in.
+
+  The call waits while the DbHandler is still forwarding the response to the client, which
+  the client socket's 30s `send_timeout` (set on the listener in `Supavisor.Application`)
+  bounds. The call's own timeout sits just above that, so it only fires if the DbHandler
+  is stuck on something else. It isn't caught: the exit crashes the ClientHandler, which
+  drops the client rather than leaving it hanging. The DbHandler sees that exit once it
+  unblocks, and either stops with it or, if the write went through, finishes the release
+  and is reclaimed by poolboy on the ClientHandler's DOWN.
+  """
+  @spec release(pid(), non_neg_integer()) ::
+          :ok | {:error, :write_seq_mismatch} | {:error, DbHandlerExitedError.t()}
+  def release(pid, write_seq) do
+    :gen_statem.call(pid, {:release, write_seq}, 35_000)
+  catch
+    :exit, {reason, _} when reason != :timeout ->
+      {:error, %DbHandlerExitedError{pid: pid, reason: reason}}
+  end
+
+  @doc """
+  Attempts to clean up session state by sending `server_reset_query` to the database.
 
   The caller is responsible for ensuring that:
   - The DbHandler is NOT actively processing a query
@@ -158,15 +181,16 @@ defmodule Supavisor.DbHandler do
   end
 
   @doc """
-  Sends prepared statement packets to a DbHandler
+  Sends a write through a DbHandler.
 
   Different from most packets, prepared statements packets involve state at the DbHandler,
-  and hence can't be sent directly to the database socket. Instead, they should be sent
-  to the DbHandler through this function.
+  and hence can't be sent directly to the database socket. A write containing any of them
+  is sent whole through this function instead, so it reaches the backend in order.
   """
-  @spec handle_prepared_statement_pkts(pid, [PreparedStatements.handled_pkt()]) :: :ok
-  def handle_prepared_statement_pkts(pid, pkts) do
-    :gen_statem.call(pid, {:handle_ps_pkts, pkts}, 15_000)
+  @spec send_prepared_write(pid, [PreparedStatements.handled_pkt()]) ::
+          :ok | {:error, ClientSocketClosedError.t()}
+  def send_prepared_write(pid, pkts) do
+    :gen_statem.call(pid, {:send_prepared_write, pkts}, 15_000)
   end
 
   @doc """
@@ -200,7 +224,13 @@ defmodule Supavisor.DbHandler do
 
     Helpers.set_log_level(config.log_level)
     Helpers.set_max_heap_size(90)
-    Logger.metadata(project: config.tenant, user: config.user, mode: config.mode)
+
+    Logger.metadata(
+      project: config.tenant,
+      user: config.user,
+      mode: config.mode,
+      db_host: to_string(config.connection_params.host)
+    )
 
     conn_params =
       if proxy do
@@ -211,8 +241,6 @@ defmodule Supavisor.DbHandler do
 
     storage_mod = BackendStorage.select(config.tenant_feature_flags)
 
-    pool = if pool_name = Map.get(args, :pool), do: GenServer.whereis(pool_name)
-
     data = %{
       id: id,
       sock: nil,
@@ -220,25 +248,25 @@ defmodule Supavisor.DbHandler do
       user: config.user,
       tenant: config.tenant,
       tenant_feature_flags: config.tenant_feature_flags,
+      server_reset_query: Map.get(config, :server_reset_query),
+      log_connections: config.log_connections,
       db_state: nil,
       parameter_status: %{},
       nonce: nil,
       server_proof: nil,
       stats: %{},
-      prepared_statements_storage: storage_mod,
-      prepared_statements: storage_mod.new(),
       proxy: proxy,
       client_tls: Map.get(config, :client_tls),
       client_jit: Map.get(config, :client_jit),
-      stream_state: MessageStreamer.new_stream_state(BackendMessageHandler),
-      backend_message_streaming: true,
+      client_ip: Map.get(config, :client_ip),
+      backend: BackendConnection.new(storage_mod),
       mode: config.mode,
       replica_type: config.replica_type,
       caller: nil,
       client_sock: nil,
-      expected_rfq: 0,
-      pool: pool,
+      write_seq: 0,
       terminating_error: nil,
+      terminating_relayed: false,
       manager_ref: nil,
       derived_secrets: nil
     }
@@ -275,14 +303,24 @@ defmodule Supavisor.DbHandler do
       mode: :binary,
       packet: :raw,
       nodelay: true,
-      active: false
+      active: false,
+      # Without this, a write to a backend that stopped acking blocks until the kernel
+      # gives up on retransmission.
+      send_timeout: 30_000,
+      send_timeout_close: true
     ]
 
     Telem.handler_action(:db_handler, :db_connection, data.id)
 
     connect_timeout = if data.proxy, do: 1_000, else: 5_000
 
-    case :gen_tcp.connect(conn_params.host, conn_params.port, sock_opts, connect_timeout) do
+    host =
+      case :inet.parse_address(conn_params.host) do
+        {:ok, ip} -> ip
+        {:error, _} -> conn_params.host
+      end
+
+    case :gen_tcp.connect(host, conn_params.port, sock_opts, connect_timeout) do
       {:ok, sock} ->
         # Ensure buffer >= recbuf to avoid unnecessary copying
         # Set once at connection time as best effort; OS may adjust recbuf later via auto-tuning.
@@ -293,12 +331,13 @@ defmodule Supavisor.DbHandler do
 
         case try_ssl_handshake({:gen_tcp, sock}, conn_params) do
           {:ok, sock} ->
-            tenant = if data.proxy, do: Supavisor.id(data.id, :tenant)
+            tenant = if data.proxy, do: proxy_tenant(data.id)
 
             options = %{
               "search_path" => Supavisor.id(data.id, :search_path),
               "client_tls" => if(data.proxy, do: to_string(data.client_tls)),
-              "jit" => if(data.proxy, do: to_string(data.client_jit))
+              "jit" => if(data.proxy, do: to_string(data.client_jit)),
+              "client_ip" => if(data.proxy, do: data.client_ip)
             }
 
             case send_startup(sock, conn_params, tenant, options) do
@@ -315,6 +354,9 @@ defmodule Supavisor.DbHandler do
 
           {:error, reason} ->
             Logger.error("DbHandler: Handshake error #{inspect(reason)}")
+
+            UpstreamTLS.maybe_log_rejection(reason, sni(conn_params), host: conn_params.host)
+
             handle_connection_failure(reason, data)
         end
 
@@ -335,7 +377,7 @@ defmodule Supavisor.DbHandler do
         Supavisor.Manager.shutdown_with_error(data.id, error)
 
       :graceful_shutdown_pool when not data.proxy ->
-        Supavisor.async_stop(data.id)
+        Supavisor.Manager.stop_pool(data.id)
 
       _ ->
         :ok
@@ -406,15 +448,26 @@ defmodule Supavisor.DbHandler do
 
         Logger.error("DbHandler: Auth error #{inspect(error)}")
 
-        {:keep_state_and_data,
+        # On a proxy connection this is the pool node's own error response
+        {:keep_state, %{data | terminating_relayed: data.proxy},
          {:next_event, :internal, {:terminate_with_error, error, pool_action}}}
+
+      # Retrying can't succeed until the upstream secret changes, so stop the pool
+      # instead of reconnecting.
+      {:unsupported_upstream_auth, error} ->
+        Logger.error("DbHandler: Auth error #{inspect(error)}")
+
+        {:keep_state_and_data,
+         {:next_event, :internal, {:terminate_with_error, error, :shutdown_pool}}}
 
       {:ready_for_query, acc} ->
         ps = acc.ps
 
-        Logger.info(
-          "DbHandler: Backend authenticated, backend_pid: #{inspect(acc[:backend_key_data][:pid])}"
-        )
+        if data.log_connections do
+          Logger.info(
+            "DbHandler: Backend authenticated, backend_pid: #{inspect(acc[:backend_key_data][:pid])}"
+          )
+        end
 
         if data.mode != :proxy do
           Supavisor.set_parameter_status(data.id, ps)
@@ -430,23 +483,44 @@ defmodule Supavisor.DbHandler do
   end
 
   # the process received message from db while idle
-  def handle_event(:info, {proto, _, bin}, :idle, %{backend_message_streaming: true} = data)
-      when proto in @proto do
+  def handle_event(:info, {proto, _, bin}, :idle, data) when proto in @proto do
     Logger.debug("DbHandler: Got db response when idle")
 
-    {:ok, updated_data, _packets} = process_backend_streaming(bin, data)
+    {backend, _to_send, _synced?} = BackendConnection.recv(data.backend, bin)
 
-    {:keep_state, updated_data}
+    {:keep_state, %{data | backend: backend}}
   end
 
-  # hot code reload compat: remove after full rollout
-  def handle_event(:info, {proto, _, _bin}, :idle, _data) when proto in @proto do
-    Logger.debug("DbHandler: Got db response when idle")
-    :keep_state_and_data
+  def handle_event(:cast, {:expect_messages, write_seq, tags}, _state, data) do
+    backend = BackendConnection.client_write(data.backend, tags)
+
+    # The CopyDone or CopyFail ending a failed COPY gets no response, so it's the write
+    # itself that syncs the backend.
+    if not BackendConnection.synced?(data.backend) and BackendConnection.synced?(backend),
+      do: ClientHandler.backend_synced(data.caller, write_seq)
+
+    {:keep_state, %{data | backend: backend, write_seq: write_seq}}
   end
 
-  def handle_event(:cast, {:expect_ready_for_query, count}, _state, data) do
-    {:keep_state, %{data | expected_rfq: data.expected_rfq + count}}
+  # Messages from the ClientHandler arrive in order, so a matching write_seq means nothing
+  # was forwarded after the write the backend caught up with.
+  def handle_event({:call, from}, {:release, write_seq}, :busy, %{write_seq: write_seq} = data) do
+    {_, stats} = Telem.network_usage(:db, data.sock, data.id, data.stats)
+    unlink_caller(data.caller)
+
+    {:next_state, :idle, %{data | stats: stats, caller: nil, client_sock: nil},
+     {:reply, from, :ok}}
+  end
+
+  # The ClientHandler already let go of us, so ignoring this would keep us checked out for
+  # as long as it lives. We unlink so it isn't taken down, and poolboy replaces us.
+  def handle_event({:call, from}, {:release, write_seq}, state, data) do
+    Logger.error(
+      "unexpected release for write #{write_seq} while #{state}, last write was #{data.write_seq}; closing server connection"
+    )
+
+    if is_pid(data.caller), do: Process.unlink(data.caller)
+    {:stop_and_reply, :normal, {:reply, from, {:error, :write_seq_mismatch}}}
   end
 
   # forward the message to the client
@@ -454,47 +528,28 @@ defmodule Supavisor.DbHandler do
       when is_pid(caller) and proto in @proto do
     Logger.debug("DbHandler: Got messages: #{Debug.packet_to_string(bin, :backend)}")
 
-    {:ok, data, to_send} = process_backend_streaming(bin, data)
-    {count, last_status, data} = handle_ready_for_query(data)
+    {backend, to_send, synced?} = BackendConnection.recv(data.backend, bin)
+    data = %{data | backend: backend}
 
-    # A batch is done when we have received the expected number of `ReadyForQuery`
-    # messages and the last status is idle and not mid-transaction.
-    outstanding = data.expected_rfq - count
-    batch_done? = outstanding <= 0 and last_status == ?I
-    data = %{data | expected_rfq: max(outstanding, 0)}
-
-    # db_status must be enqueued in the ClientHandler's mailbox before the final
-    # ReadyForQuery reaches the client socket: the client sends its next query as
-    # soon as it reads ReadyForQuery, and if that arrives while the ClientHandler
-    # is still :busy it gets forwarded to a connection the client no longer owns.
-    if batch_done?, do: ClientHandler.db_status(data.caller, :ready_for_query)
+    # Reported before the write, so it's in the ClientHandler's mailbox before the client
+    # can react to the response: its disconnect or, in session mode, its next query can't
+    # overtake it. A worker flushing to a slow client still stays out of the pool, since
+    # the release that follows is only handled once this write is done.
+    if synced?, do: ClientHandler.backend_synced(data.caller, data.write_seq)
 
     send_result = if to_send == [], do: :ok, else: client_send(data, to_send)
 
     case send_result do
       {:error, reason} ->
-        # Still linked to the ClientHandler (checkin is what unlinks), so
+        # Still linked to the ClientHandler (release is what unlinks), so
         # stopping tears the client connection down with us.
         Logger.error("DbHandler: Failed to forward message to client: #{inspect(reason)}")
         {:stop, :normal}
 
       :ok ->
-        if batch_done? do
-          case data.mode do
-            :transaction ->
-              {_, stats} = Telem.network_usage(:db, data.sock, data.id, data.stats)
-              checkin(data)
-
-              {:next_state, :idle,
-               %{data | stats: stats, caller: nil, client_sock: nil, expected_rfq: 0}}
-
-            :proxy ->
-              {:keep_state, data}
-
-            :session ->
-              {_, stats} = Telem.network_usage(:db, data.sock, data.id, data.stats)
-              {:keep_state, %{data | stats: stats}}
-          end
+        if synced? and data.mode == :session do
+          {_, stats} = Telem.network_usage(:db, data.sock, data.id, data.stats)
+          {:keep_state, %{data | stats: stats}}
         else
           {:keep_state, data}
         end
@@ -503,19 +558,20 @@ defmodule Supavisor.DbHandler do
 
   def handle_event(:info, {proto, _, bin}, :waiting_cleanup, %{caller: caller} = data)
       when is_pid(caller) and proto in @proto do
-    buffered_bin = data.pending_bin <> bin
+    {backend, _to_send, _synced?} = BackendConnection.recv(data.backend, bin)
 
-    cond do
-      String.ends_with?(buffered_bin, Server.ready_for_query()) ->
-        new_data = %{data | caller: nil, waiting_cleanup: nil, pending_bin: nil}
+    case BackendConnection.pop_query_result(backend, :server_reset_query) do
+      {:ok, backend, :ok} ->
+        new_data = %{data | backend: backend, caller: nil, waiting_cleanup: nil}
         {:next_state, :idle, new_data, {:reply, data.waiting_cleanup, :ok}}
 
-      byte_size(buffered_bin) > @cleanup_buffer_limit ->
-        Logger.error("DbHandler: Cleanup buffer limit exceeded, shutting down")
-        {:stop, :normal}
+      # Don't return to pool if reset failed.
+      {:ok, _backend, {:error, error}} ->
+        Logger.error("DbHandler: server_reset_query failed, shutting down: #{inspect(error)}")
+        {:stop_and_reply, :normal, {:reply, data.waiting_cleanup, {:error, error}}}
 
-      true ->
-        {:keep_state, %{data | pending_bin: buffered_bin}}
+      {:error, :not_yet} ->
+        {:keep_state, %{data | backend: backend}}
     end
   end
 
@@ -537,10 +593,11 @@ defmodule Supavisor.DbHandler do
         query =
           Server.extended_query("SELECT set_config('application_name', $1, false)", [app_name])
 
+        backend = BackendConnection.query(data.backend, query, :application_name)
         :ok = HandlerHelpers.sock_send(data.sock, query)
 
         {:next_state, :setting_application_name,
-         Map.merge(data, %{set_app_name_from: from, pending_bin: <<>>}),
+         Map.merge(data, %{backend: backend, set_app_name_from: from}),
          {:state_timeout, 5_000, :set_application_name_timeout}}
 
       true ->
@@ -548,22 +605,18 @@ defmodule Supavisor.DbHandler do
     end
   end
 
-  # Swallow the SET application_name response so it never reaches the client.
+  # The query's responses never reach the client.
   def handle_event(:info, {proto, _, bin}, :setting_application_name, data)
       when proto in @proto do
-    buffered_bin = data.pending_bin <> bin
+    {backend, _to_send, _synced?} = BackendConnection.recv(data.backend, bin)
 
-    cond do
-      String.ends_with?(buffered_bin, Server.ready_for_query()) ->
-        {:next_state, :busy, %{data | pending_bin: nil, set_app_name_from: nil},
-         {:reply, data.set_app_name_from, :ok}}
+    case BackendConnection.pop_query_result(backend, :application_name) do
+      {:ok, backend, result} ->
+        {:next_state, :busy, %{data | backend: backend, set_app_name_from: nil},
+         {:reply, data.set_app_name_from, result}}
 
-      byte_size(buffered_bin) > @cleanup_buffer_limit ->
-        Logger.error("DbHandler: application_name buffer limit exceeded, shutting down")
-        {:stop, :normal}
-
-      true ->
-        {:keep_state, %{data | pending_bin: buffered_bin}}
+      {:error, :not_yet} ->
+        {:keep_state, %{data | backend: backend}}
     end
   end
 
@@ -577,34 +630,33 @@ defmodule Supavisor.DbHandler do
     {:stop, :normal}
   end
 
-  def handle_event({:call, from}, {:handle_ps_pkts, pkts}, :busy, data) do
-    {iodata, data} = Enum.reduce(pkts, {[], data}, &handle_prepared_statement_pkt/2)
+  def handle_event({:call, from}, {:send_prepared_write, pkts}, :busy, data) do
+    {backend, to_backend, due, evicted} = BackendConnection.send_parked_write(data.backend, pkts)
+    if evicted > 0, do: Telem.prepared_statements_evicted(evicted, data.id)
 
-    {close_pkts, prepared_statements} = evict_exceeding(data)
+    send_result = if due == [], do: :ok, else: client_send(data, due)
 
-    :ok = HandlerHelpers.sock_send(data.sock, Enum.reverse([close_pkts | iodata]))
+    case send_result do
+      :ok ->
+        :ok = HandlerHelpers.sock_send(data.sock, to_backend)
+        {:keep_state, %{data | backend: backend}, {:reply, from, :ok}}
 
-    data = %{
-      data
-      | stream_state:
-          Enum.reduce(close_pkts, data.stream_state, fn _, stream_state ->
-            MessageStreamer.update_state(stream_state, fn BackendMessageHandler.handler_state(
-                                                            action_queue: queue
-                                                          ) = s ->
-              BackendMessageHandler.handler_state(s,
-                action_queue: :queue.in({:intercept, :close}, queue)
-              )
-            end)
-          end),
-        prepared_statements: prepared_statements
-    }
-
-    {:keep_state, data, {:reply, from, :ok}}
+      # The client missed a response, so the connection can't go on.
+      {:error, reason} ->
+        error = %ClientSocketClosedError{mode: data.mode, client_state: :busy, reason: reason}
+        {:stop_and_reply, :normal, {:reply, from, {:error, error}}}
+    end
   end
 
   def handle_event({:call, from}, {:checkout, _sock, _caller}, :terminating_with_error, data) do
     Logger.debug("DbHandler: checkout call during terminating_with_error, replying with error")
-    error = %Supavisor.Errors.CheckoutError{pid: self(), postgres_error: data.terminating_error}
+
+    error = %CheckoutError{
+      pid: self(),
+      postgres_error: data.terminating_error,
+      relayed: data.terminating_relayed
+    }
+
     {:keep_state_and_data, {:reply, from, {:error, error}}}
   end
 
@@ -622,22 +674,25 @@ defmodule Supavisor.DbHandler do
     {:keep_state_and_data, {:reply, from, {:error, error}}}
   end
 
-  def handle_event({:call, from}, {:checkout, sock, caller}, state, data) do
-    Logger.debug("DbHandler: checkout call when state was #{state}: #{inspect(caller)}")
+  def handle_event({:call, from}, {:checkout, sock, caller}, :idle, data) do
+    Logger.debug("DbHandler: checkout call: #{inspect(caller)}")
+    Process.link(caller)
 
-    if state in [:idle, :busy] do
-      Process.link(caller)
-
-      if data.mode == :proxy do
-        bin_ps = Server.encode_parameter_status(data.parameter_status)
-        send(caller, {:parameter_status, bin_ps})
-      end
-
-      {:next_state, :busy, %{data | client_sock: sock, caller: caller, expected_rfq: 0},
-       {:reply, from, {:ok, data.sock}}}
-    else
-      {:keep_state_and_data, :postpone}
+    if data.mode == :proxy do
+      bin_ps = Server.encode_parameter_status(data.parameter_status)
+      send(caller, {:parameter_status, bin_ps})
     end
+
+    {:next_state, :busy, %{data | client_sock: sock, caller: caller, write_seq: 0},
+     {:reply, from, {:ok, data.sock}}}
+  end
+
+  # poolboy reclaims a worker on its owner's DOWN, which can reach poolboy before the
+  # owner's EXIT reaches us, so a checkout can arrive while we're still running the dead
+  # client's query. It's held rather than taken: the EXIT stops us, the held call fails,
+  # and the ClientHandler retries on another worker.
+  def handle_event({:call, _from}, {:checkout, _sock, _caller}, _state, _data) do
+    {:keep_state_and_data, :postpone}
   end
 
   def handle_event({:call, from}, :ps, :busy, data) do
@@ -657,13 +712,18 @@ defmodule Supavisor.DbHandler do
         {:keep_state_and_data,
          {:reply, from, {:error, :cleanup_not_supported_in_transaction_mode}}}
 
+      state in [:idle, :busy] and is_nil(data.server_reset_query) ->
+        Logger.debug("DbHandler: server_reset_query is not set, skipping reset")
+        {:next_state, :idle, %{data | caller: nil}, {:reply, from, :ok}}
+
       state in [:idle, :busy] ->
-        Logger.debug("DbHandler: Starting cleanup, sending DISCARD ALL")
-        msg = :pgo_protocol.encode_query_message("DISCARD ALL")
+        Logger.debug("DbHandler: Starting cleanup, sending #{data.server_reset_query}")
+        msg = :pgo_protocol.encode_query_message(data.server_reset_query)
+        backend = BackendConnection.query(data.backend, msg, :server_reset_query)
         :ok = HandlerHelpers.sock_send(data.sock, msg)
 
         {:next_state, :waiting_cleanup,
-         Map.merge(data, %{waiting_cleanup: from, pending_bin: <<>>}),
+         Map.merge(data, %{backend: backend, waiting_cleanup: from}),
          {:state_timeout, 5_000, :cleanup_timeout}}
 
       true ->
@@ -815,23 +875,7 @@ defmodule Supavisor.DbHandler do
   @spec ssl_connect(Supavisor.tcp_sock(), ConnectionParameters.t(), pos_integer) ::
           {:ok, Supavisor.ssl_sock()} | {:error, term}
   defp ssl_connect({:gen_tcp, sock}, conn_params, timeout \\ 5000) do
-    opts =
-      case conn_params.upstream_verify do
-        :peer ->
-          [
-            verify: :verify_peer,
-            cacerts: [conn_params.upstream_tls_ca],
-            # unclear behavior on pg14
-            server_name_indication: conn_params.sni_hostname || conn_params.host,
-            customize_hostname_check: [{:match_fun, fn _, _ -> true end}],
-            receiver_spawn_opts: [min_heap_size: 2048]
-          ]
-
-        :none ->
-          [verify: :verify_none, receiver_spawn_opts: [min_heap_size: 2048]]
-      end
-
-    case :ssl.connect(sock, opts, timeout) do
+    case :ssl.connect(sock, ssl_options(conn_params), timeout) do
       {:ok, ssl_sock} ->
         {:ok, {:ssl, ssl_sock}}
 
@@ -839,6 +883,26 @@ defmodule Supavisor.DbHandler do
         {:error, reason}
     end
   end
+
+  @doc false
+  @spec ssl_options(ConnectionParameters.t()) :: keyword()
+  def ssl_options(conn_params) do
+    case conn_params.upstream_verify do
+      :peer ->
+        [
+          verify: :verify_peer,
+          cacerts: [conn_params.upstream_tls_ca],
+          server_name_indication: sni(conn_params),
+          receiver_spawn_opts: [min_heap_size: 2048]
+        ] ++ UpstreamTLS.ssl_opts(sni(conn_params), host: conn_params.host)
+
+      verify when verify in [:none, nil] ->
+        [verify: :verify_none, receiver_spawn_opts: [min_heap_size: 2048]]
+    end
+  end
+
+  defp sni(conn_params),
+    do: UpstreamTLS.reference_host(conn_params.sni_hostname, conn_params.host)
 
   @spec send_startup(Supavisor.sock(), ConnectionParameters.t(), String.t() | nil, map()) ::
           :ok | {:error, term}
@@ -852,19 +916,28 @@ defmodule Supavisor.DbHandler do
 
     msg =
       :pgo_protocol.encode_startup_message(
-        [
-          {"user", user},
-          {"database", conn_params.database},
-          {"application_name", conn_params.application_name}
-        ] ++
-          if(options != %{},
-            do: [{"options", StartupOptions.encode(options)}],
-            else: []
-          )
+        [{"user", user}, {"application_name", conn_params.application_name}] ++
+          database_param(conn_params.database) ++
+          options_param(options)
       )
 
     HandlerHelpers.sock_send(sock, msg)
   end
+
+  # A proxied client may have omitted the database. Omitting it here too lets
+  # the pool's node resolve the same pool id as the client's node.
+  defp database_param(nil), do: []
+  defp database_param(database), do: [{"database", database}]
+
+  defp options_param(options) when options == %{}, do: []
+  defp options_param(options), do: [{"options", StartupOptions.encode(options)}]
+
+  # The node of the pool parses the user name like the node of the client did
+  @spec proxy_tenant(Supavisor.id()) :: String.t()
+  defp proxy_tenant(Supavisor.id(type: :cluster, tenant: cluster_alias)),
+    do: "cluster." <> cluster_alias
+
+  defp proxy_tenant(Supavisor.id(tenant: tenant)), do: tenant
 
   @spec activate(Supavisor.sock()) :: :ok | {:error, term}
   defp activate({:gen_tcp, sock}) do
@@ -939,13 +1012,24 @@ defmodule Supavisor.DbHandler do
 
     secrets = data.connection_params.secrets
 
-    {client_final_message, server_proof, derived_secrets} =
-      Helpers.get_client_final(secrets, server_first_parts, nonce, secrets.user, "biws")
+    if match?(%PasswordSecrets{}, secrets) and
+         not Helpers.valid_scram_iterations?(server_first_parts.i) do
+      {:unsupported_upstream_auth,
+       %{
+         "S" => "FATAL",
+         "C" => "XX000",
+         "M" =>
+           "upstream SCRAM iteration count #{server_first_parts.i} is outside the supported range 1..#{Helpers.max_scram_iterations()}"
+       }}
+    else
+      {client_final_message, server_proof, derived_secrets} =
+        Helpers.get_client_final(secrets, server_first_parts, nonce, secrets.user, "biws")
 
-    bin = :pgo_protocol.encode_scram_response_message(client_final_message)
-    :ok = HandlerHelpers.sock_send(data.sock, bin)
+      bin = :pgo_protocol.encode_scram_response_message(client_final_message)
+      :ok = HandlerHelpers.sock_send(data.sock, bin)
 
-    {:authentication_server_first_message, server_proof, derived_secrets}
+      {:authentication_server_first_message, server_proof, derived_secrets}
+    end
   end
 
   defp handle_auth_pkts(
@@ -1011,34 +1095,18 @@ defmodule Supavisor.DbHandler do
     Supavisor.UpstreamAuthentication.delete_upstream_auth_secrets(data.id)
   end
 
-  # Returning to the pool only after the response is fully forwarded keeps
-  # workers flushing to slow clients out of circulation. If the caller died
-  # mid-send (link gone), poolboy's owner monitor already reclaimed the worker
-  # and may have handed it out, so checking in again would corrupt the pool.
-  @spec checkin(map()) :: :ok
-  defp checkin(%{caller: caller, pool: pool}) do
-    {:links, links} = Process.info(self(), :links)
+  # The ClientHandler may have been killed while waiting for the release reply, so
+  # its exit can already be queued. The backend is clean, so that exit must not
+  # take us down with it.
+  @spec unlink_caller(pid()) :: :ok
+  defp unlink_caller(caller) do
+    Process.unlink(caller)
 
-    if caller in links do
-      Process.unlink(caller)
-      :poolboy.checkin(pool, self())
+    receive do
+      {:EXIT, ^caller, _reason} -> :ok
+    after
+      0 -> :ok
     end
-
-    :ok
-  end
-
-  defp handle_ready_for_query(data) do
-    handler_state = MessageStreamer.stream_state(data.stream_state, :handler_state)
-    count = BackendMessageHandler.handler_state(handler_state, :rfq_count)
-    last_status = BackendMessageHandler.handler_state(handler_state, :last_rfq_status)
-
-    # also reset the state.
-    stream_state =
-      MessageStreamer.update_state(data.stream_state, fn s ->
-        BackendMessageHandler.handler_state(s, rfq_count: 0, last_rfq_status: nil)
-      end)
-
-    {count, last_status, %{data | stream_state: stream_state}}
   end
 
   # libpq's async API hangs when a TLS record leaves bytes in OpenSSL's
@@ -1076,136 +1144,7 @@ defmodule Supavisor.DbHandler do
 
   defp take_chunk([], _remaining, acc), do: {:lists.reverse(acc), []}
 
-  # If the prepared statement exists for us, it exists for the server, so we just send the
-  # bind to the socket. If it doesn't, we must send the parse pkt first.
-  #
-  # If we received a bind without a parse, we need to intercept the parse response, otherwise,
-  # the client will receive an unexpected message.
-  defp handle_prepared_statement_pkt({:bind_pkt, stmt_name, pkt, parse_pkt}, {iodata, data}) do
-    storage_mod = data.prepared_statements_storage
-
-    if storage_mod.member?(data.prepared_statements, stmt_name) do
-      {[pkt | iodata],
-       %{data | prepared_statements: storage_mod.touch(data.prepared_statements, stmt_name)}}
-    else
-      new_data = %{
-        data
-        | stream_state:
-            MessageStreamer.update_state(
-              data.stream_state,
-              fn BackendMessageHandler.handler_state(action_queue: queue) = s ->
-                BackendMessageHandler.handler_state(s,
-                  action_queue: :queue.in({:intercept, :parse}, queue)
-                )
-              end
-            ),
-          prepared_statements: storage_mod.put(data.prepared_statements, stmt_name)
-      }
-
-      {[[parse_pkt, pkt] | iodata], new_data}
-    end
-  end
-
-  defp handle_prepared_statement_pkt({:close_pkt, stmt_name, pkt}, {iodata, data}) do
-    storage_mod = data.prepared_statements_storage
-
-    {[pkt | iodata],
-     %{
-       data
-       | prepared_statements: storage_mod.delete(data.prepared_statements, stmt_name),
-         stream_state:
-           MessageStreamer.update_state(data.stream_state, fn BackendMessageHandler.handler_state(
-                                                                action_queue: queue
-                                                              ) = s ->
-             BackendMessageHandler.handler_state(s,
-               action_queue: :queue.in({:forward, :close}, queue)
-             )
-           end)
-     }}
-  end
-
-  defp handle_prepared_statement_pkt({:describe_pkt, _stmt_name, pkt}, {iodata, data}) do
-    {[pkt | iodata], data}
-  end
-
-  # If we stop generating unique id per statement, and instead do deterministic ids,
-  # we need to potentially drop parse pkts and return a parse response
-  defp handle_prepared_statement_pkt({:parse_pkt, stmt_name, pkt}, {iodata, data}) do
-    storage_mod = data.prepared_statements_storage
-
-    if storage_mod.member?(data.prepared_statements, stmt_name) do
-      {iodata,
-       %{
-         data
-         | prepared_statements: storage_mod.touch(data.prepared_statements, stmt_name),
-           stream_state:
-             MessageStreamer.update_state(
-               data.stream_state,
-               fn BackendMessageHandler.handler_state(action_queue: queue) = s ->
-                 BackendMessageHandler.handler_state(s,
-                   action_queue: :queue.in({:inject, :parse}, queue)
-                 )
-               end
-             )
-       }}
-    else
-      prepared_statements = storage_mod.put(data.prepared_statements, stmt_name)
-
-      {[pkt | iodata],
-       %{
-         data
-         | prepared_statements: prepared_statements,
-           stream_state:
-             MessageStreamer.update_state(
-               data.stream_state,
-               fn BackendMessageHandler.handler_state(action_queue: queue) = s ->
-                 BackendMessageHandler.handler_state(s,
-                   action_queue: :queue.in({:forward, :parse}, queue)
-                 )
-               end
-             )
-       }}
-    end
-  end
-
-  defp evict_exceeding(%{
-         prepared_statements: prepared_statements,
-         prepared_statements_storage: storage_mod,
-         id: id
-       }) do
-    limit = PreparedStatements.backend_limit()
-
-    if storage_mod.size(prepared_statements) >= limit do
-      count = div(limit, 5)
-      {evicted, prepared_statements} = storage_mod.evict(prepared_statements, count)
-      close_pkts = Enum.map(evicted, &PreparedStatements.build_close_pkt/1)
-      Telem.prepared_statements_evicted(length(evicted), id)
-
-      {close_pkts, prepared_statements}
-    else
-      {[], prepared_statements}
-    end
-  end
-
-  defp process_backend_streaming(bin, data) do
-    case MessageStreamer.handle_packets(data.stream_state, bin) do
-      {:ok, new_stream_state, packets} ->
-        {:ok, %{data | stream_state: new_stream_state}, packets}
-
-      err ->
-        err
-    end
-  end
-
-  defp last_fatal_error(%{backend_message_streaming: true} = data) do
-    BackendMessageHandler.handler_state(
-      MessageStreamer.stream_state(data.stream_state, :handler_state),
-      :fatal_error
-    )
-  end
-
-  # hot code reload compat: remove after full rollout
-  defp last_fatal_error(_data), do: nil
+  defp last_fatal_error(%{backend: backend}), do: BackendConnection.fatal_error(backend)
 
   defp get_connection_params_with_secrets(conn_params, id) do
     case Supavisor.UpstreamAuthentication.get_upstream_auth_secrets(id) do

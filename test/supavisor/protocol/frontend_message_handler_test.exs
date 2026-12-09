@@ -1,6 +1,7 @@
 defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
   import Supavisor.Asserts
 
   alias Supavisor.Protocol.FrontendMessageHandler
@@ -33,8 +34,8 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     test "passthrough for message types we ignore", %{
       stream_state: stream_state
     } do
-      # Execute message (should pass through)
-      original_bin = <<?E, 9::32, 0, 0, 0, 0, 200>>
+      # Flush message (should pass through)
+      original_bin = <<?H, 4::32>>
 
       {:ok, new_stream_state, result} =
         MessageStreamer.handle_packets(stream_state, original_bin)
@@ -47,7 +48,9 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     end
 
     test "simple query with prepared statement commands returns error" do
-      stream_state = MessageStreamer.new_stream_state(FrontendMessageHandler)
+      stream_state =
+        MessageStreamer.new_stream_state(FrontendMessageHandler)
+        |> with_simple_query_prepare_check()
 
       prepare_bin = <<?Q, 27::32, "PREPARE stmt AS SELECT 1">>
 
@@ -84,7 +87,9 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     end
 
     test "multiple statements with prepared statement commands returns error" do
-      stream_state = MessageStreamer.new_stream_state(FrontendMessageHandler)
+      stream_state =
+        MessageStreamer.new_stream_state(FrontendMessageHandler)
+        |> with_simple_query_prepare_check()
 
       multi_query_bin = <<?Q, 36::32, "SELECT 1; PREPARE stmt AS SELECT 2">>
 
@@ -92,6 +97,15 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
                error = MessageStreamer.handle_packets(stream_state, multi_query_bin)
 
       assert_valid_error(error)
+    end
+
+    test "prepared statement commands pass through when the check is disabled", %{
+      stream_state: stream_state
+    } do
+      prepare_bin = simple_query("PREPARE stmt AS SELECT 1")
+
+      assert {:ok, _, [^prepare_bin]} =
+               MessageStreamer.handle_packets(stream_state, prepare_bin)
     end
 
     test "multiple allowed statements pass through unchanged", %{stream_state: stream_state} do
@@ -107,69 +121,655 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     end
   end
 
-  # Frames `bin` and returns how many RFQ-producing messages the handler counted.
-  defp rfq_producers(stream_state, bin) do
-    {:ok, new_stream_state, _result} = MessageStreamer.handle_packets(stream_state, bin)
-    MessageStreamer.stream_state(new_stream_state, :handler_state).rfq_producers
+  defp with_leak_action(stream_state, action) do
+    MessageStreamer.update_state(stream_state, &%{&1 | leak_action: action})
   end
 
-  describe "ReadyForQuery-producer counting" do
-    test "counts a simple query (Q)", %{stream_state: stream_state} do
-      assert rfq_producers(stream_state, <<?Q, 12::32, "SELECT 1">>) == 1
+  defp with_simple_query_prepare_check(stream_state) do
+    MessageStreamer.update_state(stream_state, &%{&1 | check_simple_query_prepare?: true})
+  end
+
+  defp simple_query(query) do
+    <<?Q, byte_size(query) + 5::32, query::binary, 0>>
+  end
+
+  defp parse_message(query) do
+    <<?P, byte_size(query) + 8::32, 0, query::binary, 0, 0::16>>
+  end
+
+  defp padded_query(query, size) do
+    query <> String.duplicate("x", size - byte_size(query))
+  end
+
+  describe "SET statements in transaction mode" do
+    test "ignore action passes SET through silently", %{stream_state: stream_state} do
+      bin = simple_query("SET statement_timeout = '1s'")
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+        end)
+
+      refute log =~ "SET statement"
     end
 
-    test "counts a Sync (S)", %{stream_state: stream_state} do
-      assert rfq_producers(stream_state, <<?S, 4::32>>) == 1
+    test "log action logs a warning and passes SET through", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :log)
+      bin = simple_query("SET statement_timeout = '1s'")
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+        end)
+
+      assert log =~ "received session-level SET statement in transaction mode"
+      refute log =~ "statement_timeout"
     end
 
-    test "counts a FunctionCall (F)", %{stream_state: stream_state} do
-      assert rfq_producers(stream_state, <<?F, 4::32>>) == 1
+    test "log action detects SET in Parse messages", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :log)
+      bin = parse_message("SET statement_timeout = '1s'")
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+        end)
+
+      assert log =~ "received session-level SET statement in transaction mode"
+      refute log =~ "statement_timeout"
     end
 
-    test "does not count Parse or Execute", %{stream_state: stream_state} do
-      bin = <<?P, 16::32, 0, "select 1", 0, 0, 0>> <> <<?E, 9::32, 0, 0, 0, 0, 200>>
-      assert rfq_producers(stream_state, bin) == 0
+    test "log action ignores transaction-scoped SET variants", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :log)
+
+      for query <- [
+            "SET LOCAL statement_timeout = '1s'",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SELECT 1"
+          ] do
+        bin = simple_query(query)
+
+        log =
+          capture_log(fn ->
+            assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+          end)
+
+        refute log =~ "SET statement"
+      end
     end
 
-    test "counts a multi-statement simple query as one producer", %{stream_state: stream_state} do
-      assert rfq_producers(stream_state, <<?Q, 32::32, "SELECT 1; SELECT 2; SELECT 3">>) == 1
+    test "error action returns an error on simple query", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("SET statement_timeout = '1s'")
+
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
     end
 
-    test "counts every query in a pipelined simple-query batch", %{stream_state: stream_state} do
-      batch =
-        <<?Q, 12::32, "SELECT 1">> <> <<?Q, 12::32, "SELECT 2">> <> <<?Q, 12::32, "SELECT 3">>
+    test "error action returns an error on Parse message", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = parse_message("SET statement_timeout = '1s'")
 
-      assert rfq_producers(stream_state, batch) == 3
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
     end
 
-    test "counts only the Sync in an extended-protocol batch", %{stream_state: stream_state} do
+    test "error action detects SET in multi-statement simple queries", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("SELECT 1; SET statement_timeout = '1s'")
+
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
+    end
+
+    test "error action passes transaction-scoped SET variants through", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SET LOCAL statement_timeout = '1s'",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "BEGIN; SET LOCAL statement_timeout = '1s'; COMMIT"
+          ] do
+        bin = simple_query(query)
+        assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "error action applies when translation is disabled", %{stream_state: stream_state} do
+      stream_state =
+        MessageStreamer.update_state(
+          stream_state,
+          &%{&1 | translate?: false, leak_action: :error}
+        )
+
+      bin = simple_query("SET statement_timeout = '1s'")
+
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
+    end
+  end
+
+  # Statements other than a bare SET that also outlive the transaction and so
+  # leak state onto a backend the client will not get back.
+  describe "other session-poisoning statements" do
+    test "set_config with is_local=false is an equivalent of SET", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SELECT set_config('statement_timeout', '0', false)",
+            "SELECT set_config('search_path', 'public', FALSE)",
+            "SELECT pg_catalog.set_config('statement_timeout', '0', false)"
+          ] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :set_config}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "set_config with is_local=true is transaction-scoped and allowed", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SELECT set_config('statement_timeout', '0', true)",
+            "SELECT set_config('statement_timeout', '0', TRUE)"
+          ] do
+        bin = simple_query(query)
+        assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "set_config with a non-literal is_local is allowed", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SELECT set_config('statement_timeout', '0', $1)",
+            "SELECT set_config($1, $2, $3)"
+          ] do
+        bin = simple_query(query)
+        assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "DISCARD wipes backend state, including our prepared statement cache", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- ["DISCARD ALL", "DISCARD PLANS", "DISCARD SEQUENCES", "DISCARD TEMP"] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :discard}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "session-scoped advisory locks are held on a backend the client loses", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SELECT pg_advisory_lock(1)",
+            "SELECT pg_advisory_lock_shared(1)",
+            "SELECT pg_try_advisory_lock(1)",
+            "SELECT pg_advisory_unlock_all()"
+          ] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :advisory_lock}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "xact-scoped advisory locks are released on commit and allowed", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "SELECT pg_advisory_xact_lock(1)",
+            "SELECT pg_try_advisory_xact_lock(1)"
+          ] do
+        bin = simple_query(query)
+        assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "LISTEN/UNLISTEN register notifications the client will never receive", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- ["LISTEN chan", "UNLISTEN chan", "UNLISTEN *"] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :listen}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "WITH HOLD cursors survive commit and stay open on the backend", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("DECLARE c CURSOR WITH HOLD FOR SELECT 1")
+
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :hold_cursor}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
+    end
+
+    test "temp tables live for the lifetime of the backend connection", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for query <- [
+            "CREATE TEMP TABLE t (a int)",
+            "CREATE TEMPORARY TABLE t (a int)",
+            "CREATE TEMP TABLE t ON COMMIT PRESERVE ROWS AS SELECT 1"
+          ] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :temp_table}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "ON COMMIT DROP temp tables do not outlive the transaction", %{
+      stream_state: stream_state
+    } do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("CREATE TEMP TABLE t ON COMMIT DROP AS SELECT 1")
+
+      assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+    end
+
+    test "SET CONSTRAINTS does not outlive the transaction", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("SET CONSTRAINTS ALL DEFERRED")
+
+      assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+    end
+
+    test "LOAD attaches a module to the session", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      bin = simple_query("LOAD 'auto_explain'")
+
+      assert {:error, %Supavisor.Errors.SessionLeakError{leak: :load}} =
+               error = MessageStreamer.handle_packets(stream_state, bin)
+
+      assert_valid_error(error)
+    end
+
+    test "detected on the Parse path too, not just simple query", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for {query, leak} <- [
+            {"SELECT set_config('statement_timeout', '0', false)", :set_config},
+            {"DISCARD ALL", :discard},
+            {"SELECT pg_advisory_lock(1)", :advisory_lock},
+            {"LISTEN chan", :listen}
+          ] do
+        bin = parse_message(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: ^leak}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "detected when buried in a multi-statement simple query", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for {query, leak} <- [
+            {"SELECT 1; SELECT set_config('statement_timeout', '0', false)", :set_config},
+            {"SELECT 1; DISCARD ALL", :discard},
+            {"SELECT 1; LISTEN chan", :listen}
+          ] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: ^leak}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "reports the first leak when a query has several", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+
+      for {query, leak} <- [
+            {"DISCARD ALL; LISTEN chan", :discard},
+            {"LISTEN chan; DISCARD ALL", :listen},
+            {"SELECT 1; LOAD 'auto_explain'; DISCARD ALL", :load}
+          ] do
+        bin = simple_query(query)
+
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: ^leak}} =
+                 error = MessageStreamer.handle_packets(stream_state, bin)
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "log action warns instead of erroring", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :log)
+      bin = simple_query("DISCARD ALL")
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+        end)
+
+      assert log =~ "received DISCARD statement in transaction mode"
+    end
+
+    test "non-UTF-8 queries are passed through unchecked, with a warning", %{
+      stream_state: stream_state
+    } do
+      stream_state =
+        stream_state
+        |> with_leak_action(:error)
+        |> with_simple_query_prepare_check()
+
+      # 'café' in LATIN1
+      for query <- [
+            <<"SET application_name = 'caf", 0xE9, "'">>,
+            <<"PREPARE p AS SELECT 'caf", 0xE9, "'">>
+          ],
+          bin <- [simple_query(query), parse_message(query)] do
+        log =
+          capture_log(fn ->
+            assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+          end)
+
+        assert log =~
+                 "skipped transaction mode checks for query that is not valid UTF-8, " <>
+                   "client_encoding other than UTF8 is not supported"
+      end
+    end
+
+    test "queries up to 1 KB are checked", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      query = padded_query("SET statement_timeout = '1s'; --", 1024)
+
+      for bin <- [simple_query(query), parse_message(query)] do
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+                 MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "queries over 1 KB are passed through unchecked, with a warning", %{
+      stream_state: stream_state
+    } do
+      stream_state =
+        stream_state
+        |> with_leak_action(:error)
+        |> with_simple_query_prepare_check()
+
+      for query <- [
+            padded_query("SET statement_timeout = '1s'; --", 1025),
+            padded_query("PREPARE p AS SELECT 1; --", 1025)
+          ],
+          bin <- [simple_query(query), parse_message(query)] do
+        log =
+          capture_log(fn ->
+            assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+          end)
+
+        assert log =~
+                 "skipped transaction mode checks for query of 1025 bytes, larger than the 1024 byte limit"
+      end
+    end
+
+    test "queries with long runs of operator characters are passed through unchecked, with a warning",
+         %{stream_state: stream_state} do
+      stream_state =
+        stream_state
+        |> with_leak_action(:error)
+        |> with_simple_query_prepare_check()
+
+      operators = String.duplicate("+", 300)
+
+      for query <- [
+            "SET statement_timeout = '1s'; SELECT #{operators}1",
+            "PREPARE p AS SELECT #{operators}1"
+          ],
+          bin <- [simple_query(query), parse_message(query)] do
+        log =
+          capture_log(fn ->
+            assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+          end)
+
+        assert log =~
+                 "skipped transaction mode checks for query with long runs of operator characters"
+      end
+    end
+
+    test "comment banners are still checked", %{stream_state: stream_state} do
+      stream_state = with_leak_action(stream_state, :error)
+      query = "/*" <> String.duplicate("*", 200) <> "*/ SET statement_timeout = '1s'"
+
+      for bin <- [simple_query(query), parse_message(query)] do
+        assert {:error, %Supavisor.Errors.SessionLeakError{leak: :session_set}} =
+                 MessageStreamer.handle_packets(stream_state, bin)
+      end
+    end
+
+    test "ignore action passes them through silently", %{stream_state: stream_state} do
+      for query <- [
+            "SELECT set_config('statement_timeout', '0', false)",
+            "DISCARD ALL",
+            "SELECT pg_advisory_lock(1)",
+            "LISTEN chan"
+          ] do
+        bin = simple_query(query)
+
+        log =
+          capture_log(fn ->
+            assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(stream_state, bin)
+          end)
+
+        refute log =~ "transaction mode"
+      end
+    end
+  end
+
+  # Frames `bin` and returns the messages recorded as forwarded.
+  defp forwarded(stream_state, bin) do
+    {:ok, new_stream_state, _result} = MessageStreamer.handle_packets(stream_state, bin)
+    hs = MessageStreamer.stream_state(new_stream_state, :handler_state)
+    {forwarded, _hs} = FrontendMessageHandler.take_forwarded(hs)
+    forwarded
+  end
+
+  describe "forwarded message recording" do
+    test "records every message that affects the backend, in order", %{
+      stream_state: stream_state
+    } do
       bin =
-        <<?P, 16::32, 0, "select 1", 0, 0, 0>> <>
+        <<?Q, 12::32, "SELECT 1">> <>
+          <<?P, 16::32, 0, "select 1", 0, 0, 0>> <>
+          <<?B, 12::32, 0, 0, 0, 0, 0, 0, 0, 0>> <>
+          <<?D, 6::32, ?P, 0>> <>
           <<?E, 9::32, 0, 0, 0, 0, 200>> <>
-          <<?S, 4::32>>
+          <<?C, 6::32, ?P, 0>> <>
+          <<?S, 4::32>> <>
+          <<?F, 4::32>> <>
+          <<?c, 4::32>> <>
+          <<?f, 5::32, 0>>
 
-      assert rfq_producers(stream_state, bin) == 1
+      assert forwarded(stream_state, bin) == [?Q, ?P, ?B, ?D, ?E, ?C, ?S, ?F, ?c, ?f]
     end
 
-    test "counts every Sync in a pipelined extended-protocol batch", %{stream_state: stream_state} do
-      sequence =
-        <<?P, 16::32, 0, "select 1", 0, 0, 0>> <>
-          <<?E, 9::32, 0, 0, 0, 0, 200>> <>
-          <<?S, 4::32>>
+    test "doesn't record CopyData or Flush", %{stream_state: stream_state} do
+      bin = <<?d, 6::32, "1\n">> <> <<?H, 4::32>> <> <<?c, 4::32>>
 
-      assert rfq_producers(stream_state, sequence <> sequence) == 2
+      assert forwarded(stream_state, bin) == [?c]
     end
 
-    test "still counts (and forwards verbatim) when translation is disabled", %{
+    test "records a translated prepared statement packet with its tag", %{
+      stream_state: stream_state
+    } do
+      bin = <<?P, 18::32, "s1", 0, "select 1", 0, 0::16>> <> <<?S, 4::32>>
+
+      assert forwarded(stream_state, bin) == [{:ps, ?P}, ?S]
+    end
+
+    test "records a message only once it is fully framed across writes", %{
+      stream_state: stream_state
+    } do
+      <<first::binary-size(3), second::binary>> = <<?S, 4::32>>
+
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, first)
+      hs = MessageStreamer.stream_state(stream_state, :handler_state)
+      assert {[], hs} = FrontendMessageHandler.take_forwarded(hs)
+
+      stream_state = MessageStreamer.stream_state(stream_state, handler_state: hs)
+      assert forwarded(stream_state, second) == [?S]
+    end
+
+    test "take_forwarded clears what was recorded", %{stream_state: stream_state} do
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, <<?S, 4::32>>)
+      hs = MessageStreamer.stream_state(stream_state, :handler_state)
+
+      assert {[?S], hs} = FrontendMessageHandler.take_forwarded(hs)
+      assert {[], _hs} = FrontendMessageHandler.take_forwarded(hs)
+    end
+
+    test "records messages verbatim when translation is disabled", %{
       stream_state: stream_state
     } do
       stream_state = MessageStreamer.update_state(stream_state, &%{&1 | translate?: false})
-      sync = <<?S, 4::32>>
+      bin = <<?P, 18::32, "s1", 0, "select 1", 0, 0::16>> <> <<?S, 4::32>>
 
-      {:ok, new_stream_state, result} = MessageStreamer.handle_packets(stream_state, sync)
+      {:ok, new_stream_state, result} = MessageStreamer.handle_packets(stream_state, bin)
+      hs = MessageStreamer.stream_state(new_stream_state, :handler_state)
 
-      assert MessageStreamer.stream_state(new_stream_state, :handler_state).rfq_producers == 1
-      assert IO.iodata_to_binary(result) == sync
+      assert {[?P, ?S], _hs} = FrontendMessageHandler.take_forwarded(hs)
+      assert IO.iodata_to_binary(result) == bin
+    end
+  end
+
+  describe "split messages" do
+    # Sends `bin` in two reads, split at `at`, and returns each read's output and the tags
+    # recorded across both.
+    defp split_send(stream_state, bin, at) do
+      <<first::binary-size(at), second::binary>> = bin
+      {:ok, stream_state, first_out} = MessageStreamer.handle_packets(stream_state, first)
+      {:ok, stream_state, second_out} = MessageStreamer.handle_packets(stream_state, second)
+      hs = MessageStreamer.stream_state(stream_state, :handler_state)
+      {forwarded, _hs} = FrontendMessageHandler.take_forwarded(hs)
+      {first_out, second_out, forwarded}
+    end
+
+    defp all_off(stream_state) do
+      MessageStreamer.update_state(stream_state, &%{&1 | translate?: false, leak_action: :ignore})
+    end
+
+    @bind <<?B, 24::32, 0, "s1", 0, 0::16, 1::16, 6::32, "abcdef", 0::16>>
+    @named_parse <<?P, 18::32, "s1", 0, "select 1", 0, 0::16>>
+
+    test "streams a message no enabled feature reads", %{stream_state: stream_state} do
+      stream_state = all_off(stream_state)
+
+      for bin <- [@bind, @named_parse, simple_query("SELECT 1"), <<?E, 9::32, 0, 0, 0, 0, 200>>] do
+        {first, second, forwarded} = split_send(stream_state, bin, 8)
+        <<tag, _::binary>> = bin
+
+        assert first == [binary_part(bin, 0, 8)]
+        assert IO.iodata_to_binary(second) == binary_part(bin, 8, byte_size(bin) - 8)
+        assert forwarded == [tag]
+      end
+    end
+
+    # A CopyFail ending a failed COPY syncs the backend on the write that records it, so that
+    # has to be the write that completes it.
+    test "records a streamed message in the write that completes it", %{
+      stream_state: stream_state
+    } do
+      stream_state = all_off(stream_state)
+      <<first::binary-size(8), second::binary>> = <<?f, 10::32, "boom!", 0>>
+
+      {:ok, stream_state, [^first]} = MessageStreamer.handle_packets(stream_state, first)
+      hs = MessageStreamer.stream_state(stream_state, :handler_state)
+      assert {[], hs} = FrontendMessageHandler.take_forwarded(hs)
+
+      stream_state = MessageStreamer.stream_state(stream_state, handler_state: hs)
+      assert forwarded(stream_state, second) == [?f]
+    end
+
+    test "buffers a Bind when prepared statements are enabled", %{stream_state: stream_state} do
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
+      {first, second, _forwarded} = split_send(stream_state, @bind, 8)
+
+      assert first == []
+      assert [{:bind_pkt, _name, _bind, _parse}] = second
+    end
+
+    test "buffers a Parse, Describe and Close when only prepared statements are on", %{
+      stream_state: stream_state
+    } do
+      stream_state =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      describe = <<?D, 8::32, ?S, "s1", 0>>
+      close = <<?C, 8::32, ?S, "s1", 0>>
+
+      Enum.reduce(
+        [{@named_parse, :parse_pkt}, {describe, :describe_pkt}, {close, :close_pkt}],
+        stream_state,
+        fn {bin, kind}, stream_state ->
+          <<first::binary-size(6), second::binary>> = bin
+          {:ok, stream_state, []} = MessageStreamer.handle_packets(stream_state, first)
+          {:ok, stream_state, [pkt]} = MessageStreamer.handle_packets(stream_state, second)
+          assert elem(pkt, 0) == kind
+          stream_state
+        end
+      )
+    end
+
+    test "buffers a Parse or Query when the leak check is on", %{stream_state: stream_state} do
+      stream_state = stream_state |> all_off() |> with_leak_action(:log)
+
+      for bin <- [@named_parse, simple_query("SELECT 1")] do
+        assert {[], [^bin], _} = split_send(stream_state, bin, 8)
+      end
+    end
+
+    test "buffers a Query when the prepare check is on", %{stream_state: stream_state} do
+      stream_state = stream_state |> all_off() |> with_simple_query_prepare_check()
+      bin = simple_query("SELECT 1")
+
+      assert {[], [^bin], _} = split_send(stream_state, bin, 8)
     end
   end
 end

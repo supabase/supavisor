@@ -49,4 +49,10 @@ defmodule Supavisor.Errors.MaxConnectionsError do
   end
 
   def log_message(error), do: message(error)
+
+  @impl Supavisor.Error
+  def response_delay(_), do: Supavisor.Error.short_response_delay()
+
+  @impl Supavisor.Error
+  def fault(_), do: :user_limit
 end

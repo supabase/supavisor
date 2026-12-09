@@ -41,6 +41,42 @@ defmodule Supavisor.PromEx.Plugins.Tenant do
       buckets: [1, 5, 10, 100, 500, 1_000, 2_500, 5_000, 10_000, 15_000]
   end
 
+  defmodule ConnectionRequestBuckets do
+    @moduledoc false
+    use Peep.Buckets.Custom,
+      buckets: [
+        1,
+        2,
+        5,
+        10,
+        20,
+        25,
+        50,
+        75,
+        100,
+        150,
+        200,
+        250,
+        300,
+        400,
+        500,
+        600,
+        750,
+        1_000,
+        1_250,
+        1_500,
+        2_000,
+        2_500,
+        5_000,
+        10_000,
+        15_000,
+        20_000,
+        30_000,
+        60_000,
+        120_000
+      ]
+  end
+
   defmodule ClientConnectionLifetimeBuckets do
     @moduledoc false
 
@@ -136,6 +172,18 @@ defmodule Supavisor.PromEx.Plugins.Tenant do
             peep_bucket_calculator: Buckets
           ]
         ),
+        distribution(
+          [:supavisor, :client, :connection_request, :duration],
+          event_name: [:supavisor, :client, :connection_request, :stop],
+          measurement: :duration,
+          description:
+            "Duration from the TCP connection until a client connection request succeeded or failed, tagged with the outcome and who was at fault.",
+          tags: [:outcome, :code, :reason, :fault, :mode],
+          unit: {:native, :millisecond},
+          reporter_options: [
+            peep_bucket_calculator: ConnectionRequestBuckets
+          ]
+        ),
         sum(
           [:supavisor, :client, :network, :recv],
           event_name: [:supavisor, :client, :network, :stat],
@@ -169,6 +217,26 @@ defmodule Supavisor.PromEx.Plugins.Tenant do
           tags: @tags
         ),
         counter(
+          [:supavisor, :client, :admission, :admitted],
+          event_name: [:supavisor, :client, :admission, :admitted],
+          description:
+            "The total number of connections admitted after waiting for a free client slot.",
+          tags: [:mode]
+        ),
+        counter(
+          [:supavisor, :client, :admission, :rejected],
+          event_name: [:supavisor, :client, :admission, :rejected],
+          description:
+            "The total number of connections rejected with EMAXCONN after exhausting the wait for a free client slot.",
+          tags: [:mode]
+        ),
+        counter(
+          [:supavisor, :client, :errors],
+          event_name: [:supavisor, :client, :error],
+          description: "The total number of errors that terminated a client connection.",
+          tags: [:code, :mode, :local]
+        ),
+        counter(
           [:supavisor, :client_handler, :started, :count],
           event_name: [:supavisor, :client_handler, :started, :all],
           description: "The total number of created client_handler.",
@@ -185,7 +253,7 @@ defmodule Supavisor.PromEx.Plugins.Tenant do
           event_name: [:supavisor, :client_handler, :state],
           measurement: :duration,
           description: "Duration spent in each client_handler state.",
-          tags: [:tenant, :from_state, :to_state],
+          tags: [:from_state, :to_state],
           unit: {:native, :millisecond},
           reporter_options: [
             peep_bucket_calculator: Buckets

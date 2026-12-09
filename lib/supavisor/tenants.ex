@@ -64,6 +64,11 @@ defmodule Supavisor.Tenants do
     Tenant |> Repo.get_by(external_id: external_id) |> Repo.preload(:users)
   end
 
+  @spec tenant_exists?(String.t()) :: boolean()
+  def tenant_exists?(external_id) do
+    Tenant |> where(external_id: ^external_id) |> Repo.exists?()
+  end
+
   @spec get_cluster_by_alias(String.t()) :: Cluster.t() | nil
   def get_cluster_by_alias(alias) do
     Cluster |> Repo.get_by(alias: alias) |> Repo.preload(:cluster_tenants)
@@ -236,7 +241,7 @@ defmodule Supavisor.Tenants do
 
   @spec get_cluster_config(String.t(), String.t()) :: [ClusterTenants.t()] | {:error, any()}
   def get_cluster_config(external_id, user) do
-    case Repo.all(ClusterTenants, cluster_alias: external_id) do
+    case Repo.all(from(ct in ClusterTenants, where: ct.cluster_alias == ^external_id)) do
       [%{cluster_alias: cluster_alias, active: true} | _] ->
         user = from(u in User, where: u.db_user == ^user)
         tenant = from(t in Tenant, preload: [users: ^user])
@@ -247,6 +252,10 @@ defmodule Supavisor.Tenants do
         )
         |> Repo.all()
         |> Enum.reduce_while({nil, []}, &process_cluster/2)
+        |> case do
+          {:error, _} = error -> error
+          {_require_user, clusters} -> clusters
+        end
 
       _ ->
         {:error, :not_found}
@@ -370,8 +379,7 @@ defmodule Supavisor.Tenants do
     |> Repo.delete_all()
     |> case do
       {num, _} when num > 0 ->
-        cleanup_result = Supavisor.del_all_cache_dist(id)
-        Logger.info("Delete cache dist on delete #{id}: #{inspect(cleanup_result)}")
+        Supavisor.del_all_cache_dist(id)
         true
 
       _ ->
@@ -384,17 +392,14 @@ defmodule Supavisor.Tenants do
       {:ok, %Tenant{external_id: external_id}} ->
         operation = Keyword.get(opts, :operation, "operation")
 
-        cleanup_result = Supavisor.del_all_cache_dist(external_id)
-
-        Logger.info(
-          "Delete cache dist on #{operation} #{external_id}: #{inspect(cleanup_result)}"
-        )
+        Supavisor.del_all_cache_dist(external_id)
 
         if opts[:terminate_pools] do
           terminate_result = Supavisor.terminate_global(external_id, opts[:terminate_error])
 
           Logger.warning(
-            "Terminate pools on #{operation} #{external_id}: #{inspect(terminate_result)}"
+            "Terminate pools on #{operation} #{external_id}: #{inspect(terminate_result)}",
+            project: external_id
           )
         end
 
@@ -524,8 +529,7 @@ defmodule Supavisor.Tenants do
             )
 
             # Clear cache after SecretCheckers are updated to avoid race condition
-            cleanup_result = Supavisor.del_all_cache_dist(tenant.external_id)
-            Logger.info("Delete cache dist #{tenant.external_id}: #{inspect(cleanup_result)}")
+            Supavisor.del_all_cache_dist(tenant.external_id)
 
             :ok
 

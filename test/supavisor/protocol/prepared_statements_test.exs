@@ -100,6 +100,25 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert <<?B, _len::32, 0, "server_stmt", 0, 0, 0, 0, 0, 0, 0, 0>> = result_bin
     end
 
+    test "bind message to a named portal preserves the portal name and length" do
+      parse_pkt =
+        <<?P, 27::32, "server_stmt", 0, "select 1", 0, 0, 0>>
+
+      prepared_statement = %PreparedStatement{name: "server_stmt", parse_pkt: parse_pkt}
+      {:ok, client_statements} = Storage.put(Storage.new(), "test_stmt", prepared_statement)
+
+      payload = <<"portal1", 0, "test_stmt", 0, 0, 0, 0, 0, 0, 0>>
+      len = byte_size(payload) + 4
+
+      {:ok, ^client_statements, result} =
+        PreparedStatements.handle_bind_message(client_statements, len, payload)
+
+      assert {:bind_pkt, "server_stmt", result_bin, ^parse_pkt} = result
+
+      expected_payload = <<"portal1", 0, "server_stmt", 0, 0, 0, 0, 0, 0, 0>>
+      assert result_bin == <<?B, byte_size(expected_payload) + 4::32, expected_payload::binary>>
+    end
+
     test "describe message updates statement name" do
       parse_pkt =
         <<?P, 27::32, "server_stmt", 0, "select 1", 0, 0, 0>>
@@ -116,8 +135,9 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       # Should not change client_statements
       assert new_client_statements == client_statements
 
-      # Should return describe_pkt tuple with statement name
-      assert {:describe_pkt, "server_stmt", result_bin} = result
+      # Should return describe_pkt tuple with statement name and cached parse packet
+      assert {:describe_pkt, "server_stmt", result_bin, returned_parse_pkt} = result
+      assert returned_parse_pkt == parse_pkt
 
       # Verify the result binary has the correct format
       assert <<?D, _len::32, ?S, "server_stmt", 0>> = result_bin
@@ -178,20 +198,24 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert_valid_error(error)
     end
 
-    test "parse message returns error for duplicate PS" do
+    test "parse message for a stored name replaces the statement" do
       {:ok, client_statements} =
         Storage.put(Storage.new(), "stmt", %PreparedStatement{
           name: "server_stmt",
-          parse_pkt: <<>>
+          parse_pkt: <<0::800>>
         })
 
       len = 20
       payload = <<"stmt", 0, "select 1", 0, 0, 0>>
 
-      assert {:error, %Supavisor.Errors.DuplicatePreparedStatementError{name: "stmt"}} =
-               error = PreparedStatements.handle_parse_message(client_statements, len, payload)
+      assert {:ok, client_statements, {:parse_pkt, server_name, parse_pkt}} =
+               PreparedStatements.handle_parse_message(client_statements, len, payload)
 
-      assert_valid_error(error)
+      assert %PreparedStatement{name: ^server_name, parse_pkt: ^parse_pkt} =
+               Storage.get(client_statements, "stmt")
+
+      assert Storage.statement_count(client_statements) == 1
+      assert Storage.statement_memory(client_statements) == byte_size(parse_pkt)
     end
 
     test "parse message returns error when memory limit is reached" do

@@ -6,7 +6,7 @@ defmodule Supavisor.Integration.ProxyTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Postgrex, as: P
-  alias Supavisor.Support.{Cluster, SSLHelper}
+  alias Supavisor.Support.{Cluster, ProtocolClient, SSLHelper}
 
   @tenants ["proxy_tenant_ps_enabled", "proxy_tenant_ps_disabled"]
 
@@ -307,6 +307,67 @@ defmodule Supavisor.Integration.ProxyTest do
     assert pool_meta[:app_name] == ""
   end
 
+  @tag cluster: true
+  test "client without a database is proxied to the same pool" do
+    db_conf = Application.get_env(:supavisor, Supavisor.Repo)
+    username = db_conf[:username]
+
+    tenant =
+      Sandbox.unboxed_run(Supavisor.Repo, fn ->
+        random_suffix = :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+        tenant_id = "no_database_#{System.unique_integer([:positive])}_#{random_suffix}"
+
+        {:ok, _} =
+          Supavisor.Tenants.create_tenant(%{
+            db_host: to_string(db_conf[:hostname]),
+            db_port: db_conf[:port],
+            db_database: db_conf[:database],
+            default_parameter_status: %{},
+            external_id: tenant_id,
+            require_user: true,
+            users: [
+              %{
+                "db_user" => username,
+                "db_password" => db_conf[:password],
+                "pool_size" => 3,
+                "mode_type" => "transaction"
+              }
+            ]
+          })
+
+        on_exit(fn -> Supavisor.Tenants.delete_tenant_by_external_id(tenant_id) end)
+        tenant_id
+      end)
+
+    assert {:ok, _pid, node2} = Cluster.start_node()
+    Node.connect(node2)
+
+    # The pool lives on one of the two nodes, so one of these connections is proxied
+    socks =
+      for port <- [
+            Application.get_env(:supavisor, :proxy_port_transaction),
+            Application.get_env(:supavisor, :secondary_proxy_port)
+          ] do
+        {:ok, sock} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+        ProtocolClient.authenticate(sock, "#{username}.#{tenant}", db_conf[:password])
+        sock
+      end
+
+    for sock <- socks do
+      :ok = :gen_tcp.send(sock, <<?Q, 13::32, "SELECT 1", 0>>)
+
+      assert [<<?T, _::binary>>, <<?D, _::32, 1::16, 1::32, "1">>, _complete, <<?Z, _::binary>>] =
+               recv_until_ready_for_query(sock, "")
+    end
+
+    id = Supavisor.id(type: :single, tenant: tenant, user: username, mode: :transaction)
+
+    assert is_pid(Supavisor.get_global_sup(id))
+    assert is_nil(Supavisor.get_global_sup(Supavisor.id(id, db: db_conf[:database])))
+
+    Enum.each(socks, &:gen_tcp.close/1)
+  end
+
   for tenant <- @tenants do
     test "select with #{tenant}" do
       %{proxy: proxy, origin: origin} = setup_tenant_connections(unquote(tenant))
@@ -439,6 +500,211 @@ defmodule Supavisor.Integration.ProxyTest do
             }} = single_connection(connection_opts)
   end
 
+  describe "waiting for a free client slot" do
+    setup do
+      db_conf = Application.get_env(:supavisor, Supavisor.Repo)
+
+      connection_opts = [
+        hostname: db_conf[:hostname],
+        port: Application.get_env(:supavisor, :proxy_port_transaction),
+        username: db_conf[:username] <> ".admission_tenant",
+        database: db_conf[:database],
+        password: db_conf[:password]
+      ]
+
+      test_pid = self()
+      ref = make_ref()
+      handler_id = {__MODULE__, ref}
+
+      :telemetry.attach_many(
+        handler_id,
+        [
+          [:supavisor, :client, :admission, :admitted],
+          [:supavisor, :client, :admission, :rejected]
+        ],
+        fn event, _measurements, _metadata, _config -> send(test_pid, {ref, event}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      %{connection_opts: connection_opts, ref: ref}
+    end
+
+    test "admits a waiting client when a slot frees up", ctx do
+      ref = ctx.ref
+
+      # admission_tenant allows 2 clients, so the pool is now full
+      assert {:ok, conn} = single_connection(ctx.connection_opts)
+      assert {:ok, _conn} = single_connection(ctx.connection_opts)
+
+      test_pid = self()
+      connection_opts = ctx.connection_opts
+
+      spawn(fn ->
+        result =
+          try do
+            SingleConnection.connect(connection_opts)
+          catch
+            kind, reason -> {:error, {kind, reason}}
+          end
+
+        send(test_pid, {:waiter, result})
+      end)
+
+      # Let the third connection hit the limit and start waiting before freeing a slot.
+      Process.sleep(50)
+      GenServer.stop(conn)
+
+      assert_receive {:waiter, {:ok, _pid}}, 5_000
+      assert_receive {^ref, [:supavisor, :client, :admission, :admitted]}, 1_000
+    end
+
+    test "rejects with EMAXCONN once the wait budget is exhausted", ctx do
+      ref = ctx.ref
+
+      assert {:ok, _conn} = single_connection(ctx.connection_opts)
+      assert {:ok, _conn} = single_connection(ctx.connection_opts)
+
+      {elapsed, result} = :timer.tc(fn -> single_connection(ctx.connection_opts) end)
+
+      assert {:error,
+              %Postgrex.Error{
+                postgres: %{
+                  code: :internal_error,
+                  message: "(EMAXCONN) max client connections reached, limit: 2",
+                  pg_code: "XX000",
+                  severity: "FATAL"
+                }
+              }} = result
+
+      assert_receive {^ref, [:supavisor, :client, :admission, :rejected]}, 1_000
+
+      retries = Application.get_env(:supavisor, :admission_retries)
+      backoff = Application.get_env(:supavisor, :admission_backoff)
+      assert elapsed >= retries * div(backoff, 2) * 1_000
+    end
+  end
+
+  describe "connection request metric" do
+    @request_event [:supavisor, :client, :connection_request, :stop]
+
+    setup do
+      test_pid = self()
+      ref = make_ref()
+      handler_id = {__MODULE__, :connection_request, ref}
+      app_name = "connreq-#{System.unique_integer([:positive])}"
+
+      # The handler runs in the emitting ClientHandler, so its logger metadata tells whose
+      # request this is. Only this test's connections (unique application_name) are forwarded.
+      :telemetry.attach(
+        handler_id,
+        @request_event,
+        fn _event, measurements, metadata, _config ->
+          if Logger.metadata()[:app_name] == app_name,
+            do: send(test_pid, {ref, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      %{ref: ref, app_name: app_name, db_conf: Application.get_env(:supavisor, Supavisor.Repo)}
+    end
+
+    defp request_opts(ctx, port, tenant, password \\ nil) do
+      [
+        hostname: ctx.db_conf[:hostname],
+        port: port,
+        username: ctx.db_conf[:username] <> "." <> tenant,
+        database: ctx.db_conf[:database],
+        password: password || ctx.db_conf[:password],
+        parameters: [application_name: ctx.app_name]
+      ]
+    end
+
+    for {mode, port_key} <- [transaction: :proxy_port_transaction, session: :proxy_port_session] do
+      test "a successful #{mode} connection is recorded once, and disconnecting adds nothing",
+           ctx do
+        ref = ctx.ref
+
+        opts =
+          request_opts(
+            ctx,
+            Application.get_env(:supavisor, unquote(port_key)),
+            "proxy_tenant_ps_enabled"
+          )
+
+        assert {:ok, conn} = single_connection(opts)
+
+        assert_receive {^ref, %{duration: duration}, metadata}, 1_000
+        assert duration > 0
+
+        assert metadata == %{
+                 outcome: :ok,
+                 code: "",
+                 reason: "",
+                 fault: "",
+                 mode: unquote(mode)
+               }
+
+        GenServer.stop(conn)
+        refute_receive {^ref, _, _}, 300
+      end
+    end
+
+    test "a wrong password is recorded once as the user's fault", ctx do
+      ref = ctx.ref
+
+      opts =
+        request_opts(
+          ctx,
+          Application.get_env(:supavisor, :proxy_port_transaction),
+          "proxy_tenant_ps_enabled",
+          "definitely_wrong"
+        )
+
+      assert {:error, %Postgrex.Error{postgres: %{pg_code: "28P01"}}} = single_connection(opts)
+
+      assert_receive {^ref, _, metadata}, 1_000
+
+      assert metadata == %{
+               outcome: :error,
+               code: "EWRONGPASSWORD",
+               reason: "",
+               fault: :user,
+               mode: :transaction
+             }
+
+      refute_receive {^ref, _, _}, 300
+      Supavisor.CircuitBreaker.clear({"proxy_tenant_ps_enabled", "127.0.0.1"}, :auth_error)
+    end
+
+    test "exceeding the client limit is recorded once as a user limit", ctx do
+      ref = ctx.ref
+
+      opts =
+        request_opts(
+          ctx,
+          Application.get_env(:supavisor, :proxy_port_transaction),
+          "admission_tenant"
+        )
+
+      # admission_tenant allows 2 clients
+      assert {:ok, _} = single_connection(opts)
+      assert {:ok, _} = single_connection(opts)
+      assert {:error, %Postgrex.Error{}} = single_connection(opts)
+
+      assert_receive {^ref, _, %{outcome: :ok}}, 1_000
+      assert_receive {^ref, _, %{outcome: :ok}}, 1_000
+
+      assert_receive {^ref, _, %{outcome: :error, code: "EMAXCONN", fault: :user_limit}},
+                     1_000
+
+      refute_receive {^ref, _, _}, 300
+    end
+  end
+
   test "checkout timeout in transaction mode" do
     %{db_conf: db_conf} = setup_tenant_connections(List.first(@tenants))
 
@@ -492,12 +758,14 @@ defmodule Supavisor.Integration.ProxyTest do
 
     P.query(origin, "alter user dev_postgres with password 'postgres_new';", [])
 
-    # First attempt with new password should fail (cache not updated yet)
+    # First attempt with new password fails: the SCRAM exchange used the stale salt,
+    # but the client is told that the password was changed
     assert {:error,
             %Postgrex.Error{
               postgres: %{
                 code: :invalid_password,
-                message: "password authentication failed for user \"" <> _,
+                message: "password authentication failed for user \"dev_postgres\"",
+                hint: "The password for this user was recently changed. Retry the connection.",
                 severity: "FATAL",
                 pg_code: "28P01"
               }
@@ -512,6 +780,66 @@ defmodule Supavisor.Integration.ProxyTest do
     # First connection should still be up: we don't terminate the pool anymore when the secrets change
     assert [%Postgrex.Result{rows: [["1"]]}] =
              P.SimpleConnection.call(first_conn, {:query, "select 1;"})
+
+    :gen_statem.stop(first_conn)
+    :gen_statem.stop(second_conn)
+  end
+
+  test "change role password with cleartext auth retries against new secrets" do
+    SSLHelper.setup_downstream_certs()
+    %{origin: origin, db_conf: db_conf} = setup_tenant_connections("is_manager_cleartext")
+
+    on_exit(fn ->
+      {:ok, origin} =
+        Postgrex.start_link(
+          hostname: db_conf[:hostname],
+          port: db_conf[:port],
+          database: db_conf[:database],
+          username: db_conf[:username],
+          password: db_conf[:password]
+        )
+
+      P.query!(origin, "alter user dev_postgres_password_test with password 'postgres';", [])
+    end)
+
+    connect = fn password ->
+      opts = [
+        hostname: db_conf[:hostname],
+        port: Application.get_env(:supavisor, :proxy_port_transaction),
+        database: db_conf[:database],
+        username: "dev_postgres_password_test.is_manager_cleartext",
+        password: password,
+        ssl: [verify: :verify_none]
+      ]
+
+      with {:error, {error, _}} <- start_supervised({SingleConnection, opts}) do
+        {:error, error}
+      end
+    end
+
+    assert {:ok, first_conn} = connect.(db_conf[:password])
+
+    assert [%Postgrex.Result{rows: [["1"]]}] =
+             P.SimpleConnection.call(first_conn, {:query, "select 1;"})
+
+    P.query!(origin, "alter user dev_postgres_password_test with password 'postgres_new';", [])
+
+    # The cleartext password is checked against the refreshed secrets, so the first
+    # attempt with the new password succeeds
+    assert {:ok, second_conn} = connect.("postgres_new")
+
+    assert [%Postgrex.Result{rows: [["1"]]}] =
+             P.SimpleConnection.call(second_conn, {:query, "select 1;"})
+
+    assert {:error,
+            %Postgrex.Error{
+              postgres: %{
+                code: :invalid_password,
+                message: "password authentication failed for user \"dev_postgres_password_test\"",
+                severity: "FATAL",
+                pg_code: "28P01"
+              }
+            }} = connect.(db_conf[:password])
 
     :gen_statem.stop(first_conn)
     :gen_statem.stop(second_conn)
@@ -578,6 +906,8 @@ defmodule Supavisor.Integration.ProxyTest do
       username: db_conf[:username],
       pool_size: 1
     ]
+
+    opts = opts ++ Keyword.take(db_conf, [:parameters])
 
     with {:error, {error, _}} <- start_supervised({SingleConnection, opts}) do
       {:error, error}
@@ -668,6 +998,35 @@ defmodule Supavisor.Integration.ProxyTest do
     Supavisor.CircuitBreaker.clear(tenant, :get_secrets)
   end
 
+  test "get_secrets failures don't count towards the auth_error circuit breaker" do
+    db_conf = Application.get_env(:supavisor, Supavisor.Repo)
+    tenant = "circuit_breaker_secrets"
+
+    for _ <- 1..5 do
+      Supavisor.CircuitBreaker.record_failure(tenant, :get_secrets)
+    end
+
+    url =
+      "postgresql://postgres.#{tenant}:#{db_conf[:password]}@#{db_conf[:hostname]}:#{Application.get_env(:supavisor, :proxy_port_transaction)}/postgres"
+
+    for _ <- 1..11 do
+      assert {:error,
+              %Postgrex.Error{
+                postgres: %{
+                  code: :internal_error,
+                  message:
+                    "(ECIRCUITBREAKER) failed to retrieve database credentials after multiple attempts, new connections are temporarily blocked",
+                  pg_code: "XX000",
+                  severity: "FATAL"
+                }
+              }} = parse_uri(url) |> single_connection()
+    end
+
+    assert :ok = Supavisor.CircuitBreaker.check({tenant, "127.0.0.1"}, :auth_error)
+
+    Supavisor.CircuitBreaker.clear(tenant, :get_secrets)
+  end
+
   @tag :skip
   test "circuit breaker blocks db_connection after failures" do
     db_conf = Application.get_env(:supavisor, Supavisor.Repo)
@@ -742,6 +1101,7 @@ defmodule Supavisor.Integration.ProxyTest do
       # Restore original SSL configuration
       Application.put_env(:supavisor, :global_downstream_cert, original_cert)
       Application.put_env(:supavisor, :global_downstream_key, original_key)
+      Supavisor.Helpers.load_downstream_tls_options()
     end)
 
     db_conf = Application.get_env(:supavisor, Supavisor.Repo)
@@ -799,10 +1159,9 @@ defmodule Supavisor.Integration.ProxyTest do
         Process.sleep(500)
       end)
 
-    # Check that we logged the fatal TLS alert and terminated
     # The server will generate a FATAL alert in response to the corrupted data
-    assert log =~ "Received fatal TLS alert"
-    assert log =~ "terminating connection"
+    assert log =~ "(ECLIENTSOCKETCLOSED) Client socket closed while state was auth_"
+    assert log =~ "Fatal -"
   end
 
   test "no warm pool user has empty pool after disconnect in session mode" do
@@ -909,6 +1268,57 @@ defmodule Supavisor.Integration.ProxyTest do
              P.SimpleConnection.call(conn2, {:query, "SHOW statement_timeout;"})
 
     assert timeout != test_timeout
+  end
+
+  test "nil server_reset_query keeps session state in session mode" do
+    connection_opts = session_tenant_with_reset_query(nil)
+    test_timeout = "12345ms"
+
+    assert {:ok, conn1} = start_supervised({SingleConnection, connection_opts}, id: :conn1)
+
+    assert [%P.Result{rows: [[backend_pid_1]]}] =
+             P.SimpleConnection.call(conn1, {:query, "SELECT pg_backend_pid();"})
+
+    assert [%P.Result{}] =
+             P.SimpleConnection.call(
+               conn1,
+               {:query, "SET statement_timeout = '#{test_timeout}';"}
+             )
+
+    stop_supervised(:conn1)
+    Process.sleep(100)
+
+    assert {:ok, conn2} = start_supervised({SingleConnection, connection_opts}, id: :conn2)
+
+    assert [%P.Result{rows: [[^backend_pid_1]]}] =
+             P.SimpleConnection.call(conn2, {:query, "SELECT pg_backend_pid();"})
+
+    # No reset ran, so conn2 inherits the setting conn1 left on the backend
+    assert [%P.Result{rows: [[^test_timeout]]}] =
+             P.SimpleConnection.call(conn2, {:query, "SHOW statement_timeout;"})
+  end
+
+  test "failed server_reset_query discards the connection instead of reusing it" do
+    connection_opts = session_tenant_with_reset_query("RESET nonexistent_setting")
+
+    assert {:ok, conn1} = start_supervised({SingleConnection, connection_opts}, id: :conn1)
+
+    assert [%P.Result{rows: [[backend_pid_1]]}] =
+             P.SimpleConnection.call(conn1, {:query, "SELECT pg_backend_pid();"})
+
+    assert [%P.Result{}] =
+             P.SimpleConnection.call(conn1, {:query, "SET statement_timeout = '12345ms';"})
+
+    stop_supervised(:conn1)
+    Process.sleep(100)
+
+    assert {:ok, conn2} = start_supervised({SingleConnection, connection_opts}, id: :conn2)
+
+    # The reset errored, so conn1's backend was closed rather than returned to the pool
+    assert [%P.Result{rows: [[backend_pid_2]]}] =
+             P.SimpleConnection.call(conn2, {:query, "SELECT pg_backend_pid();"})
+
+    assert backend_pid_1 != backend_pid_2
   end
 
   test "max pools reached returns proper error" do
@@ -1258,6 +1668,56 @@ defmodule Supavisor.Integration.ProxyTest do
     database = String.replace(path, "/", "")
 
     [hostname: host, port: port, database: database, password: pass, username: username]
+  end
+
+  defp recv_until_ready_for_query(sock, buf) do
+    {:ok, data} = :gen_tcp.recv(sock, 0, 5000)
+
+    case Supavisor.Protocol.split_pkts(buf <> data) do
+      {pkts, ""} ->
+        if match?(<<?Z, _::binary>>, List.last(pkts)),
+          do: pkts,
+          else: recv_until_ready_for_query(sock, buf <> data)
+
+      _ ->
+        recv_until_ready_for_query(sock, buf <> data)
+    end
+  end
+
+  defp session_tenant_with_reset_query(reset_query) do
+    db_conf = Application.get_env(:supavisor, Supavisor.Repo)
+    random_suffix = :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+    tenant = "reset_query_#{System.unique_integer([:positive])}_#{random_suffix}"
+
+    {:ok, _} =
+      Supavisor.Tenants.create_tenant(%{
+        db_host: db_conf[:hostname],
+        db_port: db_conf[:port],
+        db_database: db_conf[:database],
+        external_id: tenant,
+        require_user: true,
+        default_parameter_status: %{"server_version" => "15.0"},
+        server_reset_query: reset_query,
+        users: [
+          %{
+            "db_user" => db_conf[:username],
+            "db_password" => db_conf[:password],
+            "pool_size" => 1,
+            "mode_type" => "session",
+            "is_manager" => true
+          }
+        ]
+      })
+
+    on_exit(fn -> Supavisor.Tenants.delete_tenant_by_external_id(tenant) end)
+
+    [
+      hostname: db_conf[:hostname],
+      port: Application.get_env(:supavisor, :proxy_port_session),
+      database: db_conf[:database],
+      password: db_conf[:password],
+      username: db_conf[:username] <> "." <> tenant
+    ]
   end
 
   defp count_pool_workers(tenant_id) do

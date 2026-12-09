@@ -44,6 +44,37 @@ defmodule Supavisor.HelpersTest do
     end
   end
 
+  describe "scram_salted_password/3" do
+    @password "do-not-log-this-password"
+
+    test "an invalid iteration count raises without the password in the stacktrace" do
+      failure = formatted_failure(fn -> @subject.scram_salted_password(@password, "salt", 0) end)
+
+      assert failure =~ "invalid SCRAM iteration count"
+      refute failure =~ @password
+    end
+
+    test "a failed derivation raises without the password in the stacktrace" do
+      failure =
+        formatted_failure(fn ->
+          @subject.scram_salted_password(@password, :not_a_binary, 4096)
+        end)
+
+      assert failure =~ "SCRAM salted password derivation failed"
+      refute failure =~ @password
+    end
+
+    defp formatted_failure(fun) do
+      try do
+        fun.()
+      catch
+        kind, reason -> Exception.format(kind, reason, __STACKTRACE__)
+      else
+        _ -> flunk("expected a raise")
+      end
+    end
+  end
+
   describe "set_min_heap_size/1" do
     test "sets min heap size to configured value" do
       expected_words = Supavisor.Helpers.mb_to_words(100)
@@ -68,6 +99,24 @@ defmodule Supavisor.HelpersTest do
 
       # Erlang rounds up to next valid heap size, so check it's at least expected
       assert new_min_heap_words >= expected_words
+    end
+  end
+
+  describe "detect_ip_version/1" do
+    test "IPv4 literal is detected" do
+      assert @subject.detect_ip_version("127.0.0.1") == :inet
+    end
+
+    test "IPv6 literal is detected" do
+      assert @subject.detect_ip_version("::1") == :inet6
+      assert @subject.detect_ip_version("2406:da12:5ca:b700:451c:8500:ef25:2c7e") == :inet6
+    end
+
+    test "a real hostname still works" do
+      # "localhost" isn't a literal address, so this exercises the unchanged
+      # fallback branch. It should resolve locally without real DNS traffic
+      # and must return one of the two valid families.
+      assert @subject.detect_ip_version("localhost") in [:inet, :inet6]
     end
   end
 end

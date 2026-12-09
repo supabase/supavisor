@@ -3,69 +3,108 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   Handles PostgreSQL frontend messages.
 
   - Parse (P), Bind (B), Close (C), Describe (D): PreparedStatements
-  - Simple Query (Q): SimpleQueryHandler
-  - Sync (S), FunctionCall (F): forwarded unchanged
+  - Simple Query (Q), Execute (E), Sync (S), FunctionCall (F), CopyDone (c), CopyFail (f):
+    forwarded unchanged
 
-  It also counts the number of messages that produce a `ReadyForQuery` response from the backend.
+  Parse (P) and Simple Query (Q) messages are validated before being handled,
+  rejecting statements that leave session state behind and prepared statement
+  commands when the tenant has those checks enabled.
+
+  It also records the messages forwarded in each write, so the DbHandler can follow the
+  backend through them (see `Supavisor.Protocol.BackendConnection`). Prepared statement
+  packets are recorded as `{:ps, tag}`, since the DbHandler decides what is sent for them.
+
+  A message that arrives over several reads is held until complete only if an enabled
+  feature reads its payload: prepared statements for P, B, C and D, and the checks above
+  for P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded
+  in the write that completes it, as a held message would be.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
 
+  alias Supavisor.Protocol.BackendConnection
+  alias Supavisor.Protocol.ParseMessageHandler
   alias Supavisor.Protocol.PreparedStatements
   alias Supavisor.Protocol.SimpleQueryHandler
 
-  @rfq_producers [?Q, ?S, ?F]
-
   @impl true
-  def handled_message_types, do: [?P, ?B, ?C, ?D, ?Q, ?S, ?F]
+  def handled_message_types, do: [?P, ?B, ?C, ?D, ?E, ?Q, ?S, ?F, ?c, ?f]
 
   @impl true
   def init_state do
     %{
       prepared_statements: PreparedStatements.init_storage(),
-      rfq_producers: 0,
+      forwarded: [],
       # Prepared statements feature flag:
-      translate?: true
+      translate?: true,
+      # Tenant's txn_mode_leak_action field:
+      leak_action: :ignore,
+      # Rejection of PREPARE/EXECUTE/DEALLOCATE on the simple query protocol.
+      # Costs a full parse of every simple query, so it is opt-in via the
+      # check_simple_query_prepare feature flag.
+      check_simple_query_prepare?: false
     }
   end
 
+  @doc """
+  Returns the messages forwarded since the last call, in order, and clears them.
+  """
+  @spec take_forwarded(map()) :: {[BackendConnection.write_tag()], map()}
+  def take_forwarded(state), do: {Enum.reverse(state.forwarded), %{state | forwarded: []}}
+
+  # A message whose payload no enabled feature reads is forwarded as it arrives, so a large
+  # one isn't held in memory whole.
   @impl true
-  def handle_message(%{translate?: false} = state, tag, len, payload) do
-    {:ok, count_rfq_producer(state, tag), <<tag, len::32, payload::binary>>}
+  def handle_partial(state, tag, _len) do
+    leak_check? = state.leak_action != :ignore
+
+    reads_payload? =
+      case tag do
+        ?P -> state.translate? or leak_check?
+        ?Q -> leak_check? or state.check_simple_query_prepare?
+        tag when tag in [?B, ?C, ?D] -> state.translate?
+        _ -> false
+      end
+
+    if reads_payload?, do: :buffer, else: :stream
   end
 
-  def handle_message(state, tag, len, payload) do
-    case tag do
-      ?P ->
-        PreparedStatements.handle_parse_message(state.prepared_statements, len, payload)
+  # Recorded in the write that completes the message.
+  @impl true
+  def handle_streamed(state, tag), do: record(state, tag)
 
-      ?B ->
+  @impl true
+  def handle_message(state, tag, len, payload) do
+    case {tag, state.translate?} do
+      {?P, _translate?} ->
+        ParseMessageHandler.handle_message(state, len, payload)
+
+      {?Q, _translate?} ->
+        SimpleQueryHandler.handle_message(state, len, payload)
+
+      {?B, true} ->
         PreparedStatements.handle_bind_message(state.prepared_statements, len, payload)
 
-      ?C ->
+      {?C, true} ->
         PreparedStatements.handle_close_message(state.prepared_statements, len, payload)
 
-      ?D ->
+      {?D, true} ->
         PreparedStatements.handle_describe_message(state.prepared_statements, len, payload)
 
-      ?Q ->
-        SimpleQueryHandler.handle_simple_query_message(state.prepared_statements, len, payload)
-
-      tag when tag in [?S, ?F] ->
+      {_tag, _translate?} ->
         {:ok, state.prepared_statements, <<tag, len::32, payload::binary>>}
     end
     |> case do
-      {:ok, new_ps_state, result} ->
-        new_state = %{state | prepared_statements: new_ps_state}
-        {:ok, count_rfq_producer(new_state, tag), result}
+      {:ok, new_ps_state, pkt} when is_tuple(pkt) ->
+        {:ok, record(%{state | prepared_statements: new_ps_state}, {:ps, tag}), pkt}
+
+      {:ok, new_ps_state, pkt} ->
+        {:ok, record(%{state | prepared_statements: new_ps_state}, tag), pkt}
 
       error ->
         error
     end
   end
 
-  defp count_rfq_producer(state, tag) when tag in @rfq_producers,
-    do: %{state | rfq_producers: state.rfq_producers + 1}
-
-  defp count_rfq_producer(state, _tag), do: state
+  defp record(state, tag), do: %{state | forwarded: [tag | state.forwarded]}
 end

@@ -9,14 +9,12 @@ defmodule Supavisor.Support.Cluster do
     """
     defstruct proxy_port_transaction: 7655,
               proxy_port_session: 7656,
-              proxy_port: 7657,
               session_proxy_ports: [13_100, 13_101, 13_102, 13_103],
               transaction_proxy_ports: [13_104, 13_105, 13_106, 13_107]
 
     @type t :: %__MODULE__{
             proxy_port_transaction: pos_integer(),
             proxy_port_session: pos_integer(),
-            proxy_port: pos_integer(),
             session_proxy_ports: [pos_integer()],
             transaction_proxy_ports: [pos_integer()]
           }
@@ -24,6 +22,16 @@ defmodule Supavisor.Support.Cluster do
 
   def start_node(name \\ :peer.random_name(), port_config \\ %PortConfig{}) do
     start_peer_node(name, clustered: true, port_config: port_config)
+  end
+
+  @doc """
+  Loads a module defined in a test file onto a peer, which can't find it on disk. Takes the
+  value of its `defmodule`, which also works inside a test.
+  """
+  @spec load_module(pid(), {:module, module(), binary(), term()}) :: :ok
+  def load_module(peer, {:module, module, binary, _result}) do
+    {:module, ^module} = :peer.call(peer, :code, :load_binary, [module, ~c"nofile", binary])
+    :ok
   end
 
   def start_node_unclustered(name \\ :peer.random_name(), port_config \\ %PortConfig{}) do
@@ -106,15 +114,6 @@ defmodule Supavisor.Support.Cluster do
          _val,
          _clustered,
          %PortConfig{proxy_port_session: port}
-       ) do
-    port
-  end
-
-  defp transform_config_value(
-         {:supavisor, :proxy_port},
-         _val,
-         _clustered,
-         %PortConfig{proxy_port: port}
        ) do
     port
   end

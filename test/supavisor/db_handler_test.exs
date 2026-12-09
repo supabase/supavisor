@@ -3,16 +3,23 @@ defmodule Supavisor.DbHandlerTest do
 
   alias Supavisor.Errors.CheckoutError
   alias Supavisor.Errors.CheckoutTimeoutError
+  alias Supavisor.Errors.ClientSocketClosedError
   alias Supavisor.Errors.DbHandlerExitedError
 
   import Supavisor.Asserts
 
   alias Supavisor.DbHandler, as: Db
-  alias Supavisor.Protocol.BackendMessageHandler
-  alias Supavisor.Protocol.MessageStreamer
+  alias Supavisor.Protocol.BackendConnection
+  alias Supavisor.Protocol.PreparedStatements.BackendStorage
   alias Supavisor.Protocol.Server
 
+  require BackendConnection
   require Supavisor
+
+  @statement_name "server_stmt"
+  @parse_pkt <<?P, 27::32, @statement_name::binary, 0, "select 1", 0, 0, 0>>
+  @bind_pkt <<?B, 23::32, 0, @statement_name::binary, 0, 0, 0, 0, 0, 0, 0>>
+  @sync_pkt <<?S, 4::32>>
 
   # import Mock
   setup do
@@ -93,7 +100,8 @@ defmodule Supavisor.DbHandlerTest do
         mode: state.mode,
         replica_type: state.replica_type,
         log_level: state.log_level,
-        tenant_feature_flags: state.tenant_feature_flags
+        tenant_feature_flags: state.tenant_feature_flags,
+        log_connections: state.log_connections
       }
 
       {:reply, config, state}
@@ -151,15 +159,13 @@ defmodule Supavisor.DbHandlerTest do
 
     base = %{
       caller: self(),
-      pool: self(),
       mode: :transaction,
       sock: {:gen_tcp, backend_sock},
       client_sock: {:gen_tcp, client_sock},
       id: make_id(),
       stats: %{},
-      expected_rfq: 0,
-      backend_message_streaming: true,
-      stream_state: MessageStreamer.new_stream_state(BackendMessageHandler)
+      write_seq: 0,
+      backend: BackendConnection.new(BackendStorage.LRU)
     }
 
     Map.merge(base, overrides)
@@ -185,7 +191,8 @@ defmodule Supavisor.DbHandlerTest do
         mode: :transaction,
         replica_type: :single,
         log_level: nil,
-        tenant_feature_flags: %{}
+        tenant_feature_flags: %{},
+        log_connections: true
       }
 
       {:ok, _manager} = start_supervised({FakeManager, manager_config})
@@ -201,6 +208,30 @@ defmodule Supavisor.DbHandlerTest do
       assert data.parameter_status == %{}
       assert data.nonce == nil
       assert data.server_proof == nil
+    end
+
+    test "sets db_host logger metadata", %{id: id} do
+      conn_params = connection_params(%{host: ~c"db.example.com"})
+
+      table = :ets.new(:tenant_cache, [:set, :public])
+      Registry.register(Supavisor.Registry.Tenants, {:cache, id}, table)
+
+      manager_config = %{
+        id: id,
+        connection_params: conn_params,
+        tenant: {:single, "test_tenant"},
+        user: "user",
+        mode: :transaction,
+        replica_type: :single,
+        log_level: nil,
+        tenant_feature_flags: %{},
+        log_connections: true
+      }
+
+      {:ok, _manager} = start_supervised({FakeManager, manager_config})
+
+      assert {:ok, :waiting_for_secrets, _data, []} = Db.init(%{id: id})
+      assert Logger.metadata()[:db_host] == "db.example.com"
     end
 
     test "enters waiting_for_secrets state when upstream secrets are missing", %{id: id} do
@@ -219,7 +250,8 @@ defmodule Supavisor.DbHandlerTest do
         mode: :transaction,
         replica_type: :single,
         log_level: nil,
-        tenant_feature_flags: %{}
+        tenant_feature_flags: %{},
+        log_connections: true
       }
 
       {:ok, _manager} = start_supervised({FakeManager, manager_config})
@@ -249,7 +281,8 @@ defmodule Supavisor.DbHandlerTest do
         mode: :transaction,
         replica_type: :single,
         log_level: nil,
-        tenant_feature_flags: %{}
+        tenant_feature_flags: %{},
+        log_connections: true
       }
 
       {:ok, _manager} = start_supervised({FakeManager, manager_config})
@@ -306,6 +339,36 @@ defmodule Supavisor.DbHandlerTest do
       # We assume that there is nothing running on this port
       # credo:disable-for-next-line Credo.Check.Readability.LargeNumbers
       {host, port} = {{127, 0, 0, 1}, 12345}
+
+      secrets = %PasswordSecrets{user: "some user", password: "secret"}
+
+      conn_params =
+        connection_params(%{
+          host: host,
+          port: port,
+          database: "some database",
+          application_name: "some application name",
+          secrets: secrets
+        })
+
+      assert {:keep_state_and_data,
+              {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
+               Db.handle_event(:internal, :connect, :connect, %{
+                 connection_params: conn_params,
+                 sock: nil,
+                 id: id,
+                 proxy: false,
+                 tenant: {:single, "some tenant"}
+               })
+
+      assert error["C"] == "08006"
+    end
+
+    test "connection_params.host given as a literal-address charlist is parsed and connected", %{
+      id: id
+    } do
+      # credo:disable-for-next-line Credo.Check.Readability.LargeNumbers
+      {host, port} = {~c"127.0.0.1", 12345}
 
       secrets = %PasswordSecrets{user: "some user", password: "secret"}
 
@@ -573,11 +636,13 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         user: "some user",
         client_sock: nil,
-        terminating_error: nil
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: false
       }
 
       # Step 1: Receive error from DB, should prepare to terminate
-      assert {:keep_state_and_data,
+      assert {:keep_state, %{terminating_relayed: false},
               {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
                Db.handle_event(:info, content, :authentication, data)
 
@@ -617,11 +682,13 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         user: "some user",
         client_sock: {:gen_tcp, send},
-        terminating_error: nil
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: false
       }
 
       # Step 1: Receive error from DB, should prepare to terminate
-      assert {:keep_state_and_data,
+      assert {:keep_state, %{terminating_relayed: false},
               {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
                Db.handle_event(:info, content, :authentication, data)
 
@@ -648,6 +715,71 @@ defmodule Supavisor.DbHandlerTest do
       # Step 3: Process finalize_termination cast, should stop
       assert {:stop, :normal} =
                Db.handle_event(:cast, :finalize_termination, :terminating_with_error, new_data)
+    end
+
+    test "marks an error response on a proxy connection as relayed", %{id: id} do
+      bin =
+        Server.error_message("XX000", "(EMAXCONN) max client connections reached, limit: 2")
+        |> IO.iodata_to_binary()
+
+      {_a, b} = sockpair()
+
+      data = %{
+        id: id,
+        mode: :session,
+        client_sock: nil,
+        terminating_error: nil,
+        terminating_relayed: false,
+        proxy: true
+      }
+
+      assert {:keep_state, %{terminating_relayed: true} = relayed_data,
+              {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
+               Db.handle_event(:info, {:tcp, b, bin}, :authentication, data)
+
+      assert {:next_state, :terminating_with_error, terminating_data} =
+               Db.handle_event(
+                 :internal,
+                 {:terminate_with_error, error, :keep_pool},
+                 :authentication,
+                 relayed_data
+               )
+
+      from = {self(), make_ref()}
+
+      assert {:keep_state_and_data, {:reply, ^from, {:error, %CheckoutError{relayed: true}}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:checkout, nil, self()},
+                 :terminating_with_error,
+                 terminating_data
+               )
+    end
+
+    test "a connection failure on a proxy connection is not relayed", %{id: id} do
+      data = %{id: id, proxy: true, tenant: {:single, "some tenant"}, terminating_relayed: false}
+
+      assert {:keep_state_and_data,
+              {:next_event, :internal, {:terminate_with_error, error, :keep_pool}}} =
+               Db.handle_event(:state_timeout, :authentication_timeout, :authentication, data)
+
+      assert {:next_state, :terminating_with_error, terminating_data} =
+               Db.handle_event(
+                 :internal,
+                 {:terminate_with_error, error, :keep_pool},
+                 :authentication,
+                 Map.merge(data, %{client_sock: nil, terminating_error: nil})
+               )
+
+      from = {self(), make_ref()}
+
+      assert {:keep_state_and_data, {:reply, ^from, {:error, %CheckoutError{relayed: false}}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:checkout, nil, self()},
+                 :terminating_with_error,
+                 terminating_data
+               )
     end
   end
 
@@ -838,7 +970,12 @@ defmodule Supavisor.DbHandlerTest do
 
       assert {:keep_state_and_data,
               {:reply, _from, {:error, :cleanup_not_supported_in_transaction_mode}}} =
-               Db.handle_event({:call, {self(), make_ref()}}, :cleanup, :idle, data)
+               Db.handle_event(
+                 {:call, {self(), make_ref()}},
+                 :cleanup,
+                 :idle,
+                 data
+               )
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -854,7 +991,12 @@ defmodule Supavisor.DbHandlerTest do
       }
 
       assert {:keep_state_and_data, {:reply, _from, {:error, :cant_cleanup_now}}} =
-               Db.handle_event({:call, {self(), make_ref()}}, :cleanup, :connect, data)
+               Db.handle_event(
+                 {:call, {self(), make_ref()}},
+                 :cleanup,
+                 :connect,
+                 data
+               )
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -866,7 +1008,9 @@ defmodule Supavisor.DbHandlerTest do
       data = %{
         sock: {:gen_tcp, send},
         mode: :session,
-        caller: self()
+        caller: self(),
+        backend: BackendConnection.new(BackendStorage.LRU),
+        server_reset_query: "DISCARD ALL"
       }
 
       from = {self(), make_ref()}
@@ -875,7 +1019,7 @@ defmodule Supavisor.DbHandlerTest do
                Db.handle_event({:call, from}, :cleanup, :idle, data)
 
       assert new_data.waiting_cleanup == from
-      assert new_data.pending_bin == <<>>
+      assert pending(new_data) == [{?Q, {:internal_query, :server_reset_query}, nil}]
 
       assert {:ok, message} = :gen_tcp.recv(recv, 0, 1000)
       assert message =~ "DISCARD ALL"
@@ -890,7 +1034,9 @@ defmodule Supavisor.DbHandlerTest do
       data = %{
         sock: {:gen_tcp, send},
         mode: :session,
-        caller: self()
+        caller: self(),
+        backend: BackendConnection.new(BackendStorage.LRU),
+        server_reset_query: "DISCARD ALL"
       }
 
       from = {self(), make_ref()}
@@ -899,10 +1045,55 @@ defmodule Supavisor.DbHandlerTest do
                Db.handle_event({:call, from}, :cleanup, :busy, data)
 
       assert new_data.waiting_cleanup == from
-      assert new_data.pending_bin == <<>>
+      assert pending(new_data) == [{?Q, {:internal_query, :server_reset_query}, nil}]
 
       assert {:ok, message} = :gen_tcp.recv(recv, 0, 1000)
       assert message =~ "DISCARD ALL"
+
+      :gen_tcp.close(send)
+      :gen_tcp.close(recv)
+    end
+
+    test "sends the configured server_reset_query" do
+      {send, recv} = sockpair()
+
+      data = %{
+        sock: {:gen_tcp, send},
+        mode: :session,
+        caller: self(),
+        backend: BackendConnection.new(BackendStorage.LRU),
+        server_reset_query: "DEALLOCATE ALL"
+      }
+
+      from = {self(), make_ref()}
+
+      assert {:next_state, :waiting_cleanup, _new_data, _timeout} =
+               Db.handle_event({:call, from}, :cleanup, :idle, data)
+
+      assert {:ok, message} = :gen_tcp.recv(recv, 0, 1000)
+      assert message =~ "DEALLOCATE ALL"
+
+      :gen_tcp.close(send)
+      :gen_tcp.close(recv)
+    end
+
+    test "skips the reset when server_reset_query is nil" do
+      {send, recv} = sockpair()
+
+      data = %{
+        sock: {:gen_tcp, send},
+        mode: :session,
+        caller: self(),
+        server_reset_query: nil
+      }
+
+      from = {self(), make_ref()}
+
+      assert {:next_state, :idle, new_data, {:reply, ^from, :ok}} =
+               Db.handle_event({:call, from}, :cleanup, :busy, data)
+
+      assert new_data.caller == nil
+      assert {:error, :timeout} = :gen_tcp.recv(recv, 0, 100)
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -917,18 +1108,41 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         caller: self(),
         waiting_cleanup: from,
-        pending_bin: <<>>
+        backend: discarding()
       }
 
-      ready_for_query = Server.ready_for_query()
-      content = {:tcp, recv, ready_for_query}
+      content = {:tcp, recv, <<?C, 16::32, "DISCARD ALL", 0>> <> Server.ready_for_query()}
 
       assert {:next_state, :idle, new_data, {:reply, ^from, :ok}} =
                Db.handle_event(:info, content, :waiting_cleanup, data)
 
       assert new_data.caller == nil
       assert new_data.waiting_cleanup == nil
-      assert new_data.pending_bin == nil
+      assert pending(new_data) == []
+
+      :gen_tcp.close(send)
+      :gen_tcp.close(recv)
+    end
+
+    test "stops when the reset query fails" do
+      {send, recv} = sockpair()
+      from = {self(), make_ref()}
+
+      data = %{
+        sock: {:gen_tcp, send},
+        mode: :session,
+        caller: self(),
+        waiting_cleanup: from,
+        backend: discarding()
+      }
+
+      error =
+        Server.encode_error_message(%{"S" => "ERROR", "C" => "42601", "M" => "syntax error"})
+
+      content = {:tcp, recv, IO.iodata_to_binary([error, Server.ready_for_query()])}
+
+      assert {:stop_and_reply, :normal, {:reply, ^from, {:error, %{"C" => "42601"}}}} =
+               Db.handle_event(:info, content, :waiting_cleanup, data)
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -943,38 +1157,16 @@ defmodule Supavisor.DbHandlerTest do
         mode: :session,
         caller: self(),
         waiting_cleanup: from,
-        pending_bin: <<>>
+        backend: discarding()
       }
 
-      partial_message = <<"partial">>
-      content = {:tcp, recv, partial_message}
+      <<first::binary-size(3), second::binary>> = Server.ready_for_query()
 
-      assert {:keep_state, new_data} =
-               Db.handle_event(:info, content, :waiting_cleanup, data)
+      assert {:keep_state, data} =
+               Db.handle_event(:info, {:tcp, recv, first}, :waiting_cleanup, data)
 
-      assert new_data.pending_bin == partial_message
-
-      :gen_tcp.close(send)
-      :gen_tcp.close(recv)
-    end
-
-    test "stops when buffer limit exceeded" do
-      {send, recv} = sockpair()
-      from = {self(), make_ref()}
-
-      data = %{
-        sock: {:gen_tcp, send},
-        mode: :session,
-        caller: self(),
-        waiting_cleanup: from,
-        pending_bin: <<>>
-      }
-
-      large_message = :binary.copy(<<1>>, 70_000)
-      content = {:tcp, recv, large_message}
-
-      assert {:stop, :normal} =
-               Db.handle_event(:info, content, :waiting_cleanup, data)
+      assert {:next_state, :idle, _data, {:reply, ^from, :ok}} =
+               Db.handle_event(:info, {:tcp, recv, second}, :waiting_cleanup, data)
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -1031,7 +1223,11 @@ defmodule Supavisor.DbHandlerTest do
       {send, recv} = sockpair()
       from = {self(), make_ref()}
 
-      data = %{sock: {:gen_tcp, send}, mode: :session}
+      data = %{
+        sock: {:gen_tcp, send},
+        mode: :session,
+        backend: BackendConnection.new(BackendStorage.LRU)
+      }
 
       assert {:next_state, :setting_application_name, new_data,
               {:state_timeout, 5_000, :set_application_name_timeout}} =
@@ -1043,7 +1239,13 @@ defmodule Supavisor.DbHandlerTest do
                )
 
       assert new_data.set_app_name_from == from
-      assert new_data.pending_bin == <<>>
+
+      assert pending(new_data) == [
+               {?P, {:internal_query, :application_name}, nil},
+               {?B, {:internal_query, :application_name}, nil},
+               {?E, {:internal_query, :application_name}, nil},
+               {?S, {:internal_query, :application_name}, nil}
+             ]
 
       assert {:ok, message} = :gen_tcp.recv(recv, 0, 1000)
       assert message =~ "SELECT set_config('application_name', $1, false)"
@@ -1061,16 +1263,43 @@ defmodule Supavisor.DbHandlerTest do
         sock: {:gen_tcp, send},
         mode: :session,
         set_app_name_from: from,
-        pending_bin: <<>>
+        backend: setting_application_name()
       }
 
-      content = {:tcp, recv, Server.ready_for_query()}
+      responses =
+        <<?1, 4::32>> <>
+          <<?2, 4::32>> <>
+          <<?D, 16::32, 1::16, 6::32, "my app">> <>
+          <<?C, 13::32, "SELECT 1", 0>> <> Server.ready_for_query()
 
       assert {:next_state, :busy, new_data, {:reply, ^from, :ok}} =
-               Db.handle_event(:info, content, :setting_application_name, data)
+               Db.handle_event(:info, {:tcp, recv, responses}, :setting_application_name, data)
 
-      assert new_data.pending_bin == nil
       assert new_data.set_app_name_from == nil
+      assert pending(new_data) == []
+
+      :gen_tcp.close(send)
+      :gen_tcp.close(recv)
+    end
+
+    test "replies with the error when set_config fails, returning to :busy" do
+      {send, recv} = sockpair()
+      from = {self(), make_ref()}
+
+      data = %{
+        sock: {:gen_tcp, send},
+        mode: :session,
+        set_app_name_from: from,
+        backend: setting_application_name()
+      }
+
+      error =
+        Server.encode_error_message(%{"S" => "ERROR", "C" => "XX000", "M" => "boom"})
+
+      content = {:tcp, recv, IO.iodata_to_binary([error, Server.ready_for_query()])}
+
+      assert {:next_state, :busy, _new_data, {:reply, ^from, {:error, %{"C" => "XX000"}}}} =
+               Db.handle_event(:info, content, :setting_application_name, data)
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -1084,37 +1313,22 @@ defmodule Supavisor.DbHandlerTest do
         sock: {:gen_tcp, send},
         mode: :session,
         set_app_name_from: from,
-        pending_bin: <<>>
+        backend: setting_application_name()
       }
 
-      partial_message = <<"partial">>
-      content = {:tcp, recv, partial_message}
+      responses = <<?1, 4::32>> <> <<?2, 4::32>> <> <<?C, 13::32, "SELECT 1", 0>>
+      <<first::binary-size(3), second::binary>> = Server.ready_for_query()
 
-      assert {:keep_state, new_data} =
-               Db.handle_event(:info, content, :setting_application_name, data)
+      assert {:keep_state, data} =
+               Db.handle_event(
+                 :info,
+                 {:tcp, recv, responses <> first},
+                 :setting_application_name,
+                 data
+               )
 
-      assert new_data.pending_bin == partial_message
-
-      :gen_tcp.close(send)
-      :gen_tcp.close(recv)
-    end
-
-    test "stops when buffer limit exceeded" do
-      {send, recv} = sockpair()
-      from = {self(), make_ref()}
-
-      data = %{
-        sock: {:gen_tcp, send},
-        mode: :session,
-        set_app_name_from: from,
-        pending_bin: <<>>
-      }
-
-      large_message = :binary.copy(<<1>>, 70_000)
-      content = {:tcp, recv, large_message}
-
-      assert {:stop, :normal} =
-               Db.handle_event(:info, content, :setting_application_name, data)
+      assert {:next_state, :busy, _data, {:reply, ^from, :ok}} =
+               Db.handle_event(:info, {:tcp, recv, second}, :setting_application_name, data)
 
       :gen_tcp.close(send)
       :gen_tcp.close(recv)
@@ -1133,77 +1347,314 @@ defmodule Supavisor.DbHandlerTest do
     end
   end
 
-  describe "handle_event/4 :busy ReadyForQuery batching" do
-    test "releases the backend once the single expected ReadyForQuery arrives" do
-      data = busy_data(%{expected_rfq: 1})
+  describe "handle_event/4 prepared statement packets" do
+    test "replays a missing parse before a named statement describe" do
+      {backend_send, backend_recv} = sockpair()
+      {client_send, client_recv} = sockpair()
+      describe_pkt = <<?D, 17::32, ?S, @statement_name::binary, 0>>
+      from = {self(), make_ref()}
 
-      assert {:next_state, :idle, new_data} =
-               Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
+      data =
+        busy_data(%{
+          sock: {:gen_tcp, backend_send},
+          client_sock: {:gen_tcp, client_send},
+          backend: backend_with([])
+        })
+        |> expecting(1, [{:ps, ?D}])
 
-      assert new_data.caller == nil
-      assert new_data.expected_rfq == 0
-      assert_received {:"$gen_cast", {:db_status, :ready_for_query}}
+      assert {:keep_state, new_data, {:reply, ^from, :ok}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:send_prepared_write,
+                  [{:describe_pkt, @statement_name, describe_pkt, @parse_pkt}]},
+                 :busy,
+                 data
+               )
+
+      assert {:ok, sent} = :gen_tcp.recv(backend_recv, 0, 1000)
+      assert sent == @parse_pkt <> describe_pkt
+
+      assert BackendStorage.LRU.member?(statements(new_data), @statement_name)
+
+      assert {:keep_state, _data} =
+               Db.handle_event(:info, {:tcp, :sock, <<?1, 4::32>>}, :busy, new_data)
+
+      assert {:error, :timeout} = :gen_tcp.recv(client_recv, 0, 50)
     end
 
-    test "holds the backend until every pipelined ReadyForQuery has arrived" do
-      data = busy_data(%{expected_rfq: 3})
+    test "sends only describe when the named statement exists on the backend" do
+      {backend_send, backend_recv} = sockpair()
+      describe_pkt = <<?D, 17::32, ?S, @statement_name::binary, 0>>
+      from = {self(), make_ref()}
 
-      # Only one of the three expected replies so far: stay busy, no release.
+      data =
+        busy_data(%{sock: {:gen_tcp, backend_send}, backend: backend_with([@statement_name])})
+        |> expecting(1, [{:ps, ?D}])
+
+      assert {:keep_state, new_data, {:reply, ^from, :ok}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:send_prepared_write,
+                  [{:describe_pkt, @statement_name, describe_pkt, @parse_pkt}]},
+                 :busy,
+                 data
+               )
+
+      assert {:ok, ^describe_pkt} = :gen_tcp.recv(backend_recv, 0, 1000)
+      assert pending(new_data) == [{?D, :forward, @statement_name}]
+    end
+
+    test "answers a Parse the backend already has once nothing is left before it" do
+      {backend_send, backend_recv} = sockpair()
+      {client_send, client_recv} = sockpair()
+      from = {self(), make_ref()}
+
+      data =
+        busy_data(%{
+          sock: {:gen_tcp, backend_send},
+          client_sock: {:gen_tcp, client_send},
+          backend: backend_with([@statement_name])
+        })
+        |> expecting(1, [{:ps, ?P}])
+
+      assert {:keep_state, new_data, {:reply, ^from, :ok}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:send_prepared_write, [{:parse_pkt, @statement_name, @parse_pkt}]},
+                 :busy,
+                 data
+               )
+
+      assert {:ok, <<?1, 4::32>>} = :gen_tcp.recv(client_recv, 0, 1000)
+      assert {:error, :timeout} = :gen_tcp.recv(backend_recv, 0, 50)
+      assert pending(new_data) == []
+    end
+
+    test "stops without sending the write when the client misses an answered Parse" do
+      {backend_send, backend_recv} = sockpair()
+      {client_send, _client_recv} = sockpair()
+      :ok = :gen_tcp.close(client_send)
+      from = {self(), make_ref()}
+
+      data =
+        busy_data(%{
+          sock: {:gen_tcp, backend_send},
+          client_sock: {:gen_tcp, client_send},
+          backend: backend_with([@statement_name])
+        })
+        |> expecting(1, [{:ps, ?P}, ?S])
+
+      assert {:stop_and_reply, :normal,
+              {:reply, ^from,
+               {:error, %ClientSocketClosedError{client_state: :busy, reason: :closed}}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:send_prepared_write, [{:parse_pkt, @statement_name, @parse_pkt}, @sync_pkt]},
+                 :busy,
+                 data
+               )
+
+      assert {:error, :timeout} = :gen_tcp.recv(backend_recv, 0, 50)
+    end
+  end
+
+  describe "handle_event/4 :busy batch completion" do
+    test "reports the synced write and waits for the release" do
+      data = busy_data() |> expecting(1, [?Q])
+
       assert {:keep_state, data} =
                Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
 
-      refute_received {:"$gen_cast", {:db_status, :ready_for_query}}
-      assert data.expected_rfq == 2
+      assert_received {:"$gen_cast", {:backend_synced, 1}}
+      assert data.caller
+      from = {self(), make_ref()}
 
-      # The remaining two arrive together, draining the batch, so we release.
-      two = Server.ready_for_query() <> Server.ready_for_query()
+      assert {:next_state, :idle, data, {:reply, ^from, :ok}} =
+               Db.handle_event({:call, from}, {:release, 1}, :busy, data)
 
-      assert {:next_state, :idle, _new_data} =
-               Db.handle_event(:info, {:tcp, :sock, two}, :busy, data)
-
-      assert_received {:"$gen_cast", {:db_status, :ready_for_query}}
+      assert data.caller == nil
     end
 
-    test "does not release mid-transaction even when the expected count is met" do
-      data = busy_data(%{expected_rfq: 1})
-      in_transaction = <<?Z, 5::32, ?T>>
+    # The report precedes the write, so the ClientHandler sees it before the client can
+    # react to the response.
+    test "reports the synced write before forwarding it to the client" do
+      {client_send, _client_recv} = sockpair()
+      :ok = :gen_tcp.close(client_send)
+      data = busy_data(%{client_sock: {:gen_tcp, client_send}}) |> expecting(1, [?Q])
 
-      assert {:keep_state, data} =
-               Db.handle_event(:info, {:tcp, :sock, in_transaction}, :busy, data)
+      assert {:stop, :normal} =
+               Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
 
-      refute_received {:"$gen_cast", {:db_status, :ready_for_query}}
-      assert data.expected_rfq == 0
+      assert_received {:"$gen_cast", {:backend_synced, 1}}
     end
 
-    test "detects a ReadyForQuery that splits across two socket reads" do
-      <<first::binary-size(4), second::binary>> = Server.ready_for_query()
-      data = busy_data(%{expected_rfq: 1})
+    test "stops without taking the ClientHandler down on a release for an earlier write" do
+      caller = spawn_link(fn -> Process.sleep(:infinity) end)
+      data = busy_data(%{caller: caller}) |> expecting(1, [?Q]) |> expecting(2, [?Q])
+      from = {self(), make_ref()}
 
-      # Partial ReadyForQuery: nothing framed yet, stay busy.
-      assert {:keep_state, data} =
-               Db.handle_event(:info, {:tcp, :sock, first}, :busy, data)
+      assert {:stop_and_reply, :normal, {:reply, ^from, {:error, :write_seq_mismatch}}} =
+               Db.handle_event({:call, from}, {:release, 1}, :busy, data)
 
-      refute_received {:"$gen_cast", {:db_status, :ready_for_query}}
-
-      # Second read completes it, the framer reassembles it, and we release.
-      assert {:next_state, :idle, _new_data} =
-               Db.handle_event(:info, {:tcp, :sock, second}, :busy, data)
-
-      assert_received {:"$gen_cast", {:db_status, :ready_for_query}}
+      {:links, links} = Process.info(self(), :links)
+      refute caller in links
     end
 
-    test "expect_ready_for_query cast accumulates the expected count" do
-      data = busy_data()
+    test "discards the exit of a ClientHandler that released it" do
+      data = busy_data() |> expecting(1, [?Q])
+      send(self(), {:EXIT, data.caller, :normal})
+      from = {self(), make_ref()}
 
-      assert {:keep_state, data} =
-               Db.handle_event(:cast, {:expect_ready_for_query, 2}, :busy, data)
+      assert {:next_state, :idle, _data, {:reply, ^from, :ok}} =
+               Db.handle_event({:call, from}, {:release, 1}, :busy, data)
 
-      assert data.expected_rfq == 2
-
-      assert {:keep_state, data} =
-               Db.handle_event(:cast, {:expect_ready_for_query, 3}, :busy, data)
-
-      assert data.expected_rfq == 5
+      refute_received {:EXIT, _pid, _reason}
     end
+
+    test "expect_messages cast queues the messages in order and keeps the latest write" do
+      data = busy_data() |> expecting(1, [?P, ?B]) |> expecting(2, [?E, ?S])
+
+      assert pending(data) == [
+               {?P, :forward, nil},
+               {?B, :forward, nil},
+               {?E, :forward, nil},
+               {?S, :forward, nil}
+             ]
+
+      assert data.write_seq == 2
+    end
+
+    test "does not report while an extended batch waits for its Sync" do
+      data = busy_data() |> expecting(1, [?P, ?B, ?E])
+      responses = <<?1, 4::32>> <> <<?2, 4::32>> <> <<?C, 13::32, "SELECT 1", 0>>
+
+      assert {:keep_state, data} = Db.handle_event(:info, {:tcp, :sock, responses}, :busy, data)
+
+      refute_received {:"$gen_cast", {:backend_synced, _write_seq}}
+
+      data = expecting(data, 2, [?S])
+
+      assert {:keep_state, _data} =
+               Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
+
+      assert_received {:"$gen_cast", {:backend_synced, 2}}
+    end
+
+    test "a later chunk without a ReadyForQuery doesn't report again" do
+      data = busy_data(%{mode: :session})
+
+      assert {:keep_state, data} =
+               Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
+
+      assert_received {:"$gen_cast", {:backend_synced, 0}}
+
+      notice = <<?N, 5::32, 0>>
+      assert {:keep_state, _data} = Db.handle_event(:info, {:tcp, :sock, notice}, :busy, data)
+
+      refute_received {:"$gen_cast", {:backend_synced, _write_seq}}
+    end
+
+    # poolboy reclaims the worker on the ClientHandler's DOWN, which can reach it first. Taking
+    # the new caller now would hand it a backend still running the old client's query.
+    test "postpones a checkout while busy" do
+      data = busy_data() |> expecting(1, [?Q])
+      from = {self(), make_ref()}
+
+      assert {:keep_state_and_data, :postpone} =
+               Db.handle_event({:call, from}, {:checkout, :sock, self()}, :busy, data)
+    end
+
+    test "checkout starts the write sequence over" do
+      data = busy_data(%{caller: nil, client_sock: nil, write_seq: 7})
+      {client_sock, _recv} = sockpair()
+      from = {self(), make_ref()}
+
+      assert {:next_state, :busy, data, {:reply, ^from, {:ok, _sock}}} =
+               Db.handle_event(
+                 {:call, from},
+                 {:checkout, {:gen_tcp, client_sock}, self()},
+                 :idle,
+                 data
+               )
+
+      assert data.write_seq == 0
+    end
+
+    test "sends a whole write in order, resolving each prepared statement packet" do
+      {backend_send, backend_recv} = sockpair()
+      execute_pkt = <<?E, 9::32, 0, 0, 0, 0, 0>>
+      from = {self(), make_ref()}
+
+      # What the ClientHandler announces for the write below: plain packets with their own
+      # tags, prepared statement packets as `{:ps, tag}`.
+      data =
+        busy_data(%{sock: {:gen_tcp, backend_send}, backend: backend_with([])})
+        |> expecting(1, [{:ps, ?B}, ?E, {:ps, ?B}, ?E, ?S])
+
+      bind = {:bind_pkt, @statement_name, @bind_pkt, @parse_pkt}
+      pkts = [bind, execute_pkt, bind, execute_pkt, @sync_pkt]
+
+      assert {:keep_state, _data, {:reply, ^from, :ok}} =
+               Db.handle_event({:call, from}, {:send_prepared_write, pkts}, :busy, data)
+
+      expected = @parse_pkt <> @bind_pkt <> execute_pkt <> @bind_pkt <> execute_pkt <> @sync_pkt
+      assert {:ok, ^expected} = :gen_tcp.recv(backend_recv, byte_size(expected), 1000)
+    end
+
+    test "reports the statements evicted for a write" do
+      event = [:supavisor, :db_handler, :prepared_statements, :evicted]
+      ref = :telemetry_test.attach_event_handlers(self(), [event])
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      from = {self(), make_ref()}
+      limit = Supavisor.Protocol.PreparedStatements.backend_limit()
+      evicted_count = div(limit, 5)
+
+      data =
+        busy_data(%{backend: backend_with(for i <- 1..limit, do: "old_#{i}")})
+        |> expecting(1, [{:ps, ?B}, ?S])
+
+      tenant = Supavisor.id(data.id, :tenant)
+      pkts = [{:bind_pkt, @statement_name, @bind_pkt, @parse_pkt}, @sync_pkt]
+
+      assert {:keep_state, _data, {:reply, ^from, :ok}} =
+               Db.handle_event({:call, from}, {:send_prepared_write, pkts}, :busy, data)
+
+      assert_received {^event, ^ref, %{count: ^evicted_count}, %{tenant: ^tenant}}
+    end
+  end
+
+  defp expecting(data, write_seq, tags) do
+    {:keep_state, data} =
+      Db.handle_event(:cast, {:expect_messages, write_seq, tags}, :busy, data)
+
+    data
+  end
+
+  defp pending(data), do: :queue.to_list(BackendConnection.backend(data.backend, :requests))
+
+  defp statements(data), do: BackendConnection.backend(data.backend, :statements)
+
+  defp backend_with(statements) do
+    BackendConnection.backend(BackendConnection.new(BackendStorage.LRU),
+      statements:
+        Enum.reduce(statements, BackendStorage.LRU.new(), &BackendStorage.LRU.put(&2, &1))
+    )
+  end
+
+  defp discarding do
+    BackendConnection.query(
+      BackendConnection.new(BackendStorage.LRU),
+      :pgo_protocol.encode_query_message("DISCARD ALL"),
+      :server_reset_query
+    )
+  end
+
+  defp setting_application_name do
+    BackendConnection.query(
+      BackendConnection.new(BackendStorage.LRU),
+      Server.extended_query("SELECT set_config('application_name', $1, false)", ["my app"]),
+      :application_name
+    )
   end
 end

@@ -10,31 +10,45 @@ if Tenants.get_tenant_by_external_id(tenant_name) do
   Tenants.delete_tenant_by_external_id(tenant_name)
 end
 
-if !Tenants.get_tenant_by_external_id("is_manager") do
-  {:ok, _} =
-    %{
-      db_host: db_conf[:hostname],
-      db_port: db_conf[:port],
-      db_database: db_conf[:database],
-      default_parameter_status: %{},
-      external_id: "is_manager",
-      require_user: false,
-      auth_query: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$1;",
-      users: [
-        %{
-          "db_user" => db_conf[:username],
-          "db_password" => db_conf[:password],
-          "pool_size" => 2,
-          "mode_type" => "transaction",
-          "is_manager" => true,
-          "pool_checkout_timeout" => 1000
-        }
-      ]
-    }
-    |> Tenants.create_tenant()
-end
+[
+  {"is_manager", %{}},
+  {"is_manager_cleartext", %{"cleartext_auth_over_tls" => true}}
+]
+|> Enum.each(fn {tenant, feature_flags} ->
+  if !Tenants.get_tenant_by_external_id(tenant) do
+    {:ok, _} =
+      %{
+        db_host: db_conf[:hostname],
+        db_port: db_conf[:port],
+        db_database: db_conf[:database],
+        default_parameter_status: %{},
+        external_id: tenant,
+        require_user: false,
+        auth_query: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$1;",
+        feature_flags: feature_flags,
+        users: [
+          %{
+            "db_user" => db_conf[:username],
+            "db_password" => db_conf[:password],
+            "pool_size" => 2,
+            "mode_type" => "transaction",
+            "is_manager" => true,
+            "pool_checkout_timeout" => 1000
+          }
+        ]
+      }
+      |> Tenants.create_tenant()
+  end
+end)
 
-["proxy_tenant1", "syn_tenant", "prom_tenant", "max_pool_tenant", "metrics_tenant"]
+[
+  "proxy_tenant1",
+  "syn_tenant",
+  "syn_tenant_local_wins",
+  "prom_tenant",
+  "max_pool_tenant",
+  "metrics_tenant"
+]
 |> Enum.each(fn tenant ->
   if !Tenants.get_tenant_by_external_id(tenant) do
     {:ok, _} =
@@ -120,6 +134,28 @@ if !Tenants.get_tenant_by_external_id("proxy_pool_tenant") do
     |> Tenants.create_tenant()
 end
 
+if !Tenants.get_tenant_by_external_id("admission_tenant") do
+  {:ok, _} =
+    %{
+      db_host: db_conf[:hostname],
+      db_port: db_conf[:port],
+      db_database: db_conf[:database],
+      default_parameter_status: %{},
+      external_id: "admission_tenant",
+      require_user: true,
+      users: [
+        %{
+          "db_user" => db_conf[:username],
+          "db_password" => db_conf[:password],
+          "pool_size" => 2,
+          "max_clients" => 2,
+          "mode_type" => "transaction"
+        }
+      ]
+    }
+    |> Tenants.create_tenant()
+end
+
 if !Tenants.get_tenant_by_external_id("dead_port_repro_tenant") do
   {:ok, _} =
     %{
@@ -146,7 +182,8 @@ end
 [
   {"proxy_tenant_ps_enabled", %{"named_prepared_statements" => true}},
   {"proxy_tenant_ps_disabled", %{"named_prepared_statements" => false}},
-  {"proxy_tenant_pgoptions", %{}}
+  {"proxy_tenant_pgoptions", %{}},
+  {"proxy_tenant_psql", %{}}
 ]
 |> Enum.each(fn {tenant, feature_flags} ->
   if !Tenants.get_tenant_by_external_id(tenant) do
@@ -220,9 +257,33 @@ end
       |> Tenants.create_tenant()
   end
 end)
+
+# Create tenant for the secret invalidation cluster test
+if !Tenants.get_tenant_by_external_id("secret_invalidation_tenant") do
+  {:ok, _} =
+    %{
+      db_host: db_conf[:hostname],
+      db_port: db_conf[:port],
+      db_database: db_conf[:database],
+      default_parameter_status: %{},
+      external_id: "secret_invalidation_tenant",
+      require_user: true,
+      users: [
+        %{
+          "db_user" => db_conf[:username],
+          "db_password" => db_conf[:password],
+          "pool_size" => 1,
+          "mode_type" => "transaction"
+        }
+      ]
+    }
+    |> Tenants.create_tenant()
+end
+
 # Create cluster test tenants for integration tests
 for i <- 1..10 do
   tenant_id = "cluster_pool_tenant_#{i}"
+
   if !Tenants.get_tenant_by_external_id(tenant_id) do
     {:ok, _} =
       %{
