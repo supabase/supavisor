@@ -248,10 +248,12 @@ defmodule Supavisor.ClientHandler do
         # TLS connection process when `:ssl.handshake/3` takes over the socket.
         with :ok <- HandlerHelpers.setopts(sock, active: false),
              send(self(), {:tcp, port, receive_tcp_buffered(port, client_hello)}),
-             {:ok, ssl_sock} <- :ssl.handshake(port, opts, @ssl_handshake_timeout) do
+             {:ok, ssl_sock} <- :ssl.handshake(port, opts, @ssl_handshake_timeout),
+             {:ok, tls_info} <- client_tls_info(data, ssl_sock) do
           socket = {:ssl, ssl_sock}
-          data = %{data | sock: socket, ssl: true}
-          Logger.metadata(tls: true)
+          Telem.client_tls_handshake(tls_info)
+          data = %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}
+          Logger.metadata(tls: true, tls_group: tls_info.group)
 
           case :ssl.negotiated_protocol(ssl_sock) do
             {:ok, @alpn_protocol} ->
@@ -266,6 +268,9 @@ defmodule Supavisor.ClientHandler do
               )
           end
         else
+          {:error, %ClientSocketClosedError{} = exception} ->
+            Error.terminate_with_error(data, exception, :handshake)
+
           {:error, reason} ->
             Error.terminate_with_error(data, %SslHandshakeError{reason: reason}, :handshake)
         end

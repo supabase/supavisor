@@ -231,6 +231,31 @@ defmodule Supavisor.Integration.SSLCertNegotiationTest do
                         group: :none
                       }}
     end
+
+    test "tags a direct SSL handshake", %{ref: ref} do
+      port = Application.get_env(:supavisor, :proxy_port_transaction)
+      {:ok, tcp} = :gen_tcp.connect(~c"localhost", port, [:binary, active: false])
+
+      {:ok, _} =
+        :ssl.connect(
+          tcp,
+          [
+            versions: [:"tlsv1.3"],
+            ciphers: [%{key_exchange: :any, cipher: :aes_128_gcm, mac: :aead, prf: :sha256}],
+            supported_groups: [:x25519],
+            verify: :verify_none,
+            alpn_advertised_protocols: ["postgresql"]
+          ],
+          5_000
+        )
+
+      assert_receive {^ref, %{},
+                      %{
+                        version: :"tlsv1.3",
+                        cipher_suite: "TLS_AES_128_GCM_SHA256",
+                        group: :x25519
+                      }}
+    end
   end
 
   defp connect_with_ciphers(type) do
