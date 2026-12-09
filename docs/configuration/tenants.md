@@ -44,6 +44,8 @@ connection
 
 `client_idle_timeout` - the maximum duration of an idle client connection
 
+`server_idle_timeout` - the maximum duration of an idle database connection
+
 `server_reset_query` - the query run on a session mode connection before it is returned to the pool (`DISCARD ALL` by default, `null` to skip)
 
 `log_connections` - log client and server (pool) connections and client disconnections (default `true`)
