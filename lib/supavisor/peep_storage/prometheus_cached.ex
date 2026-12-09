@@ -123,8 +123,14 @@ defmodule Supavisor.PeepStorage.PrometheusCached do
         case :ets.lookup(reverse_tags_tid, tags_id) do
           [{_, tags}] ->
             formatted = do_format_labels(Map.merge(global_tags, tags))
-            :ets.insert(cache_tid, {tags_id, formatted})
-            formatted
+
+            # The metrics cleaner caches :deleted for an id it is sweeping.
+            # Don't overwrite it, and skip the id if it got there first.
+            if :ets.insert_new(cache_tid, {tags_id, formatted}) do
+              formatted
+            else
+              resolve_labels(reverse_tags_tid, cache_tid, tags_id, global_tags)
+            end
 
           [] ->
             # Entry was deleted by the metrics cleaner between the cache

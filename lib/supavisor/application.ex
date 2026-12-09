@@ -41,6 +41,10 @@ defmodule Supavisor.Application do
 
     :ok = Logger.add_handlers(:supavisor)
 
+    for backend <- Application.get_env(:supavisor, :logger_backends, []) do
+      {:ok, _} = LoggerBackends.add(backend)
+    end
+
     :ok =
       :gen_event.swap_sup_handler(
         :erl_signal_server,

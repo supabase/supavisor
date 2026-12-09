@@ -67,7 +67,7 @@ defmodule Supavisor.ClientHandler.AuthMethods.SCRAM do
   """
   @spec handle_scram_first(Context.t(), binary()) ::
           {:ok, binary(), Context.t()} | {:error, Exception.t()}
-  def handle_scram_first(context, bin) do
+  def handle_scram_first(%Context{} = context, bin) do
     with {:ok, {scram_user, nonce, channel}} <- decode_scram_first(bin, context),
          {:ok, %{sasl_secrets: secret}} <-
            ClientAuthentication.fetch_validation_secrets(

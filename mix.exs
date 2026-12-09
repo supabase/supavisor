@@ -5,15 +5,20 @@ defmodule Supavisor.MixProject do
     [
       app: :supavisor,
       version: version(),
-      elixir: "~> 1.14",
+      elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
       deps: deps(),
       releases: releases(),
       dialyzer: [plt_add_apps: [:mix]],
-      test_coverage: [tool: ExCoveralls],
-      preferred_cli_env: [
+      test_coverage: [tool: ExCoveralls]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
         coveralls: :test,
         "coveralls.html": :test,
         "coveralls.github": :test,
@@ -45,24 +50,22 @@ defmodule Supavisor.MixProject do
   # Type `mix help deps` for examples and options.
   defp deps do
     [
-      {:phoenix, "~> 1.7.2"},
+      {:phoenix, "~> 1.7.25"},
       {:phoenix_ecto, "~> 4.4"},
       {:ecto_sql, "~> 3.10"},
-      {:postgrex,
-       github: "elixir-ecto/postgrex",
-       ref: "0f92ae39c8f43b6cf39a46ab1142f6fc09be40fe",
-       override: true},
+      {:postgrex, "~> 0.22.1"},
       {:phoenix_view, "~> 2.0.2"},
-      {:phoenix_live_view, "~> 1.0"},
+      {:phoenix_live_view, "~> 1.0 and >= 1.0.20"},
       {:phoenix_live_dashboard, "~> 0.7"},
       {:telemetry_poller, "~> 1.0"},
       {:peep, "~> 4.4.0", override: true},
-      {:plug_cowboy, "~> 2.5"},
+      {:plug_cowboy, "~> 2.9"},
       {:req, "~> 0.6.1"},
       {:prom_ex, "~> 1.10"},
       {:open_api_spex, "~> 3.16"},
       {:libcluster, "~> 3.5"},
       {:logflare_logger_backend, github: "Logflare/logflare_logger_backend", tag: "v0.11.4"},
+      {:logger_backends, "~> 1.0"},
       {:distillery, "~> 2.1"},
       {:cachex, "~> 3.6"},
       {:inet_cidr, "~> 1.0.0"},
@@ -101,7 +104,7 @@ defmodule Supavisor.MixProject do
       {:stream_data, "~> 1.0", only: [:dev, :test]},
       # Override needed due to eflambe
       {:meck, "~> 1.0", only: [:dev, :test], override: true},
-      {:tidewave, "~> 0.9.1", only: [:dev]}
+      {:tidewave, "~> 0.9.2", only: [:dev]}
     ]
   end
 
