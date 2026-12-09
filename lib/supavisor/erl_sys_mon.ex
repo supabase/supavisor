@@ -9,6 +9,7 @@ defmodule Supavisor.ErlSysMon do
 
   use GenServer
   alias Supavisor.Helpers
+  alias Supavisor.PromEx.Plugins.Dist
 
   require Logger
 
@@ -28,6 +29,12 @@ defmodule Supavisor.ErlSysMon do
     ])
 
     {:ok, []}
+  end
+
+  def handle_info({:monitor, pid, :busy_dist_port, _port} = msg, state) when is_pid(pid) do
+    Dist.emit_busy()
+    log_process_info(msg, pid)
+    {:noreply, state}
   end
 
   def handle_info({:monitor, pid, _type, _meta} = msg, state) when is_pid(pid) do
