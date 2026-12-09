@@ -25,12 +25,12 @@ defmodule Supavisor.SynHandler do
   def on_process_left(:tenant_pools, {tenant, db_user} = group_name, pid, id, reason) do
     logger_metadata(id)
 
+    Logger.debug("SynHandler: pool left #{inspect(group_name)}: #{inspect(reason)}")
+
     if last_pool_left?(tenant, db_user, pid, reason) do
       Supavisor.ClientAuthentication.invalidate_local(tenant, db_user)
       Logger.info("SynHandler: invalidated client authentication cache")
     end
-
-    Logger.debug("SynHandler: pool left #{inspect(group_name)}: #{inspect(reason)}")
   end
 
   def on_process_left(_scope, _group_name, _pid, _id, _reason), do: :ok

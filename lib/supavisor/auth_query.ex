@@ -8,6 +8,7 @@ defmodule Supavisor.AuthQuery do
   alias Supavisor.Helpers
   alias Supavisor.Secrets.{ManagerSecrets, SASLSecrets}
   alias Supavisor.Tenants.Tenant
+  alias Supavisor.UpstreamTLS
 
   @max_scram_iterations Helpers.max_scram_iterations()
 
@@ -175,18 +176,19 @@ defmodule Supavisor.AuthQuery do
 
   defp validate_iterations(iterations), do: {:ok, iterations}
 
-  defp build_ssl_options(%Tenant{upstream_ssl: true, upstream_verify: :peer} = tenant) do
-    sni = tenant.sni_hostname || tenant.db_host
+  @doc false
+  @spec build_ssl_options(Tenant.t()) :: keyword()
+  def build_ssl_options(%Tenant{upstream_ssl: true, upstream_verify: :peer} = tenant) do
+    sni = UpstreamTLS.reference_host(tenant.sni_hostname, tenant.db_host)
 
     [
       verify: :verify_peer,
       cacerts: [Helpers.upstream_cert(tenant.upstream_tls_ca)],
-      server_name_indication: String.to_charlist(sni),
-      customize_hostname_check: [{:match_fun, fn _, _ -> true end}]
-    ]
+      server_name_indication: sni
+    ] ++ UpstreamTLS.ssl_opts(sni, host: tenant.db_host)
   end
 
-  defp build_ssl_options(_tenant) do
+  def build_ssl_options(_tenant) do
     [verify: :verify_none]
   end
 end
