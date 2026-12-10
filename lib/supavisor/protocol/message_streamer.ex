@@ -145,7 +145,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
   defp handle_pkt(acc, binary) do
     case binary do
       <<tag, len::32, payload::binary-size(len - 4), rest::binary>> ->
-        case handle_message(acc, tag, len, payload) do
+        case handle_message(acc, binary, tag, len, payload) do
           {:ok, new_handler_state, pkt} ->
             do_handle_packets(
               stream_state(acc,
@@ -188,7 +188,8 @@ defmodule Supavisor.Protocol.MessageStreamer do
     end
   end
 
-  defp handle_message(acc, tag, len, payload) do
+  # `binary` starts with the message.
+  defp handle_message(acc, binary, tag, len, payload) do
     handler_module = stream_state(acc, :handler_module)
     handler_state = stream_state(acc, :handler_state)
     handled_message_types = handler_module.handled_message_types()
@@ -196,8 +197,8 @@ defmodule Supavisor.Protocol.MessageStreamer do
     if tag in handled_message_types do
       handler_module.handle_message(handler_state, tag, len, payload)
     else
-      # Pass through unchanged for messages we're not interested in
-      {:ok, handler_state, <<tag, len::32, payload::binary>>}
+      # Passed through as a slice of the read, so its payload isn't copied.
+      {:ok, handler_state, binary_part(binary, 0, len + 1)}
     end
   end
 
