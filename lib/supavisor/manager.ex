@@ -542,15 +542,22 @@ defmodule Supavisor.Manager do
   defp remove_subscriber(state, ref, pid) do
     :ets.delete(state.tid, ref)
     :ets.delete(state.pid_to_ref, pid)
-    Process.cancel_timer(state.check_ref)
 
-    state = %{
-      state
-      | check_ref: check_subscribers(),
-        wait_ps: Enum.reject(state.wait_ps, &(&1 == pid))
-    }
+    state = %{state | wait_ps: Enum.reject(state.wait_ps, &(&1 == pid))}
+
+    state =
+      if :ets.info(state.tid, :size) == 0 do
+        restart_subscriber_check(state)
+      else
+        state
+      end
 
     maybe_complete_drain(state)
+  end
+
+  defp restart_subscriber_check(state) do
+    Process.cancel_timer(state.check_ref)
+    %{state | check_ref: check_subscribers()}
   end
 
   defp maybe_complete_drain(%{drain_caller: nil} = state), do: state
