@@ -182,15 +182,14 @@ defmodule Supavisor.ClientHandler do
 
     # SSL negotiation, S/N/Error
     if tls_options do
-      :ok = HandlerHelpers.setopts(sock, active: false)
-
-      with :ok <- client_sock_send(data, "S", :handshake),
+      with :ok <- client_setopts(data, sock, active: false),
+           :ok <- client_sock_send(data, "S", :handshake),
            {:ok, ssl_sock} <-
              TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout),
-           {:ok, tls_info} <- client_tls_info(data, ssl_sock) do
-        socket = {:ssl, ssl_sock}
+           {:ok, tls_info} <- client_tls_info(data, ssl_sock),
+           socket = {:ssl, ssl_sock},
+           :ok <- client_setopts(data, socket, active: @switch_active_count) do
         Telem.client_tls_handshake(tls_info)
-        :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
         Logger.metadata(tls: true, tls_group: tls_info.group)
         {:keep_state, %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}}
       else
@@ -1073,6 +1072,17 @@ defmodule Supavisor.ClientHandler do
       {:error, reason} ->
         {:error,
          %ClientSocketClosedError{mode: data.mode, client_state: client_state, reason: reason}}
+    end
+  end
+
+  defp client_setopts(data, sock, opts) do
+    case HandlerHelpers.setopts(sock, opts) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         %ClientSocketClosedError{mode: data.mode, client_state: :handshake, reason: reason}}
     end
   end
 
