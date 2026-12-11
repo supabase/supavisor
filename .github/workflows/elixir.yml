@@ -22,7 +22,7 @@ env:
 jobs:
   deps:
     name: Build deps
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     outputs:
       build-cache-key: ${{ steps.build-cache-key.outputs.key }}
 
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
@@ -62,14 +62,14 @@ jobs:
 
   format:
     name: Formatting checks
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     needs: [deps]
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
@@ -83,14 +83,14 @@ jobs:
 
   credo:
     name: Code style
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     needs: [deps]
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
@@ -120,17 +120,17 @@ jobs:
 
   tests:
     name: Run tests
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     needs: [deps]
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Postgres
-        run: docker-compose -f ./docker-compose.db.yml up -d
+        run: docker compose -f ./docker-compose.db.yml up -d
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
@@ -182,17 +182,17 @@ jobs:
 
   integration:
     name: Run integration tests
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     needs: [deps]
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Postgres
-        run: docker-compose -f ./docker-compose.db.yml up -d
+        run: docker compose -f ./docker-compose.db.yml up -d
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
@@ -275,14 +275,14 @@ jobs:
 
   dialyzer:
     name: Dialyze
-    runs-on: u22-arm-runner
+    runs-on: blacksmith-4vcpu-ubuntu-2604-arm
     needs: [deps]
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Setup Elixir
         id: beam
-        uses: erlef/setup-beam@ee09b1e59bb240681c382eb1f0abc6a04af72764 # v1.23.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
