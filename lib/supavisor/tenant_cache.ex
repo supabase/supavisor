@@ -66,6 +66,9 @@ defmodule Supavisor.TenantCache do
       _ ->
         true
     end
+  rescue
+    # Ignore if racing with shutdown
+    ArgumentError -> true
   end
 
   @spec delete_upstream_auth_secrets(Supavisor.id()) :: true
@@ -77,5 +80,8 @@ defmodule Supavisor.TenantCache do
       _ ->
         true
     end
+  rescue
+    # Ignore if racing with shutdown
+    ArgumentError -> true
   end
 end
