@@ -115,11 +115,9 @@ defmodule Supavisor.Tenants do
     end
   end
 
-  defp user_cache_ttl({:ok, _}),
-    do: Application.get_env(:supavisor, :user_cache_ttl, :timer.hours(24))
+  defp user_cache_ttl({:ok, _}), do: Application.fetch_env!(:supavisor, :user_cache_ttl)
 
-  defp user_cache_ttl({:error, _}),
-    do: Application.get_env(:supavisor, :user_cache_error_ttl, :timer.hours(1))
+  defp user_cache_ttl({:error, _}), do: Application.fetch_env!(:supavisor, :user_cache_error_ttl)
 
   @spec get_user(atom(), String.t(), String.t() | nil, String.t() | nil) ::
           {:ok, map()}
