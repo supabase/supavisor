@@ -557,6 +557,13 @@ defmodule Supavisor.Manager do
 
   defp restart_subscriber_check(state) do
     Process.cancel_timer(state.check_ref)
+
+    receive do
+      :check_subscribers -> :ok
+    after
+      0 -> :ok
+    end
+
     %{state | check_ref: check_subscribers()}
   end
 
