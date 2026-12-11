@@ -422,7 +422,11 @@ defmodule SupavisorWeb.OpenApiSchemas do
         tenant: %Schema{type: :string, description: "External ID"},
         user: %Schema{type: :string, description: "Database user"},
         mode: %Schema{type: :string, description: "Pooling mode"},
-        database: %Schema{type: :string, description: "Database name"},
+        database: %Schema{
+          type: :string,
+          nullable: true,
+          description: "Database name, null for pools of clients that sent no database"
+        },
         from_node: %Schema{type: :string, description: "Node the pool is moved from"},
         to_node: %Schema{type: :string, description: "Node the pool is moved to"}
       },
