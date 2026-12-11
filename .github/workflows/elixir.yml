@@ -107,6 +107,7 @@ jobs:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
       - name: Set up Rust
+        id: rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
@@ -124,9 +125,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-build-native-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
+          # Artifacts from another rustc are rebuilt in full, so the compiler is part of the key.
+          key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
-            ${{ runner.os }}-build-native-
+            ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
@@ -168,6 +170,7 @@ jobs:
         with:
           bun-version: '1.3.6'
       - name: Set up Rust
+        id: rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
@@ -185,9 +188,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-build-native-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
+          # Artifacts from another rustc are rebuilt in full, so the compiler is part of the key.
+          key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
-            ${{ runner.os }}-build-native-
+            ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
@@ -237,6 +241,7 @@ jobs:
           otp-version: '29.1.3'
           elixir-version: '1.20.5'
       - name: Set up Rust
+        id: rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
@@ -254,9 +259,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-build-native-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
+          # Artifacts from another rustc are rebuilt in full, so the compiler is part of the key.
+          key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
-            ${{ runner.os }}-build-native-
+            ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
