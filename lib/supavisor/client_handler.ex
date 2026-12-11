@@ -603,10 +603,11 @@ defmodule Supavisor.ClientHandler do
         {:backend_synced, _write_seq},
         :busy,
         %{
-          mode: :transaction,
+          mode: mode,
           stream_state: MessageStreamer.stream_state(in_flight_pkt: {_tag, _remaining_len})
         }
-      ) do
+      )
+      when mode in [:transaction, :session] do
     :keep_state_and_data
   end
 

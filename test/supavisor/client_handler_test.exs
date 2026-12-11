@@ -463,6 +463,14 @@ defmodule Supavisor.ClientHandlerTest do
       refute_received {:released, _write_seq}
       refute_received {:"$gen_cast", {:checkin, _db_pid}}
     end
+
+    test "stays busy in session mode while a message is partly forwarded", %{data: data} do
+      stream_state = MessageStreamer.stream_state(data.stream_state, in_flight_pkt: {?d, 10})
+      data = %{data | mode: :session, stream_state: stream_state}
+
+      assert :keep_state_and_data =
+               @subject.handle_event(:cast, {:backend_synced, 3}, :busy, data)
+    end
   end
 
   # Stands in for a DbHandler, answering one release with `reply` and reporting it.
