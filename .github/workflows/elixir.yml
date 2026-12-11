@@ -20,8 +20,10 @@ env:
 
 jobs:
   deps:
-    name: Fetch deps
+    name: Build deps
     runs-on: u22-arm-runner
+    outputs:
+      build-cache-key: ${{ steps.build-cache-key.outputs.key }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -40,6 +42,22 @@ jobs:
             ${{ runner.os }}-mix-
       - name: Install dependencies
         run: mix deps.get --check-locked
+      - name: Compute compiled deps cache key
+        id: build-cache-key
+        env:
+          KEY: ${{ runner.os }}-${{ runner.arch }}-build-deps-${{ env.MIX_ENV }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.exs', 'mix.lock', 'config/config.exs', 'config/test.exs') }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+      # No restore-keys: any change to the inputs rebuilds the deps from scratch.
+      - name: Cache compiled deps
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # The wildcard is needed for the exclusion to apply.
+          path: |
+            _build/${{ env.MIX_ENV }}/lib/*
+            !_build/${{ env.MIX_ENV }}/lib/supavisor
+          key: ${{ steps.build-cache-key.outputs.key }}
+      - name: Compile deps
+        run: mix deps.compile
 
   format:
     name: Formatting checks
@@ -80,6 +98,15 @@ jobs:
         with:
           path: deps
           key: ${{ runner.os }}-mix-${{ hashFiles(format('{0}{1}', github.workspace, '/mix.lock')) }}
+      - name: Restore compiled deps
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # The wildcard is needed for the exclusion to apply.
+          path: |
+            _build/${{ env.MIX_ENV }}/lib/*
+            !_build/${{ env.MIX_ENV }}/lib/supavisor
+          key: ${{ needs.deps.outputs.build-cache-key }}
+      # Rebuilds the deps if the restore above missed.
       - name: Compile deps
         run: mix deps.compile
       - name: Credo checks
@@ -129,6 +156,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
+      - name: Restore compiled deps
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # The wildcard is needed for the exclusion to apply.
+          path: |
+            _build/${{ env.MIX_ENV }}/lib/*
+            !_build/${{ env.MIX_ENV }}/lib/supavisor
+          key: ${{ needs.deps.outputs.build-cache-key }}
+      # Rebuilds the deps if the restore above missed.
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
@@ -192,6 +228,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
+      - name: Restore compiled deps
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # The wildcard is needed for the exclusion to apply.
+          path: |
+            _build/${{ env.MIX_ENV }}/lib/*
+            !_build/${{ env.MIX_ENV }}/lib/supavisor
+          key: ${{ needs.deps.outputs.build-cache-key }}
+      # Rebuilds the deps if the restore above missed.
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
@@ -263,6 +308,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(format('{0}{1}', github.workspace, '/native/**/Cargo.lock')) }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-build-native-${{ steps.rust.outputs.cachekey }}-
+      - name: Restore compiled deps
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # The wildcard is needed for the exclusion to apply.
+          path: |
+            _build/${{ env.MIX_ENV }}/lib/*
+            !_build/${{ env.MIX_ENV }}/lib/supavisor
+          key: ${{ needs.deps.outputs.build-cache-key }}
+      # Rebuilds the deps if the restore above missed.
       - name: Compile deps
         run: mix deps.compile
       - name: Compile
