@@ -233,7 +233,15 @@ config :supavisor,
   tls_handshake_queue_target_ms:
     System.get_env("TLS_HANDSHAKE_QUEUE_TARGET_MS", "100") |> String.to_integer(),
   tls_handshake_queue_interval_ms:
-    System.get_env("TLS_HANDSHAKE_QUEUE_INTERVAL_MS", "1000") |> String.to_integer()
+    System.get_env("TLS_HANDSHAKE_QUEUE_INTERVAL_MS", "1000") |> String.to_integer(),
+  user_cache_ttl:
+    System.get_env("USER_CACHE_TTL_SECONDS", "86400")
+    |> String.to_integer()
+    |> :timer.seconds(),
+  user_cache_error_ttl:
+    System.get_env("USER_CACHE_ERROR_TTL_SECONDS", "3600")
+    |> String.to_integer()
+    |> :timer.seconds()
 
 if config_env() != :test do
   upstream_tls_hostname_check =

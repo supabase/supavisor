@@ -75,6 +75,8 @@ This document provides a categorized list of all environment variables used in S
 | `METRICS_TOKEN_BLOCKLIST` | Comma-separated list of blocked metrics tokens                  | -             | No                   |
 | `CACHE_BYPASS_USERS`      | Comma-separated list of users to skip validation secret caching | -             | No                   |
 | `NO_WARM_POOL_USERS`      | Comma-separated list of users with no warm pool (min size 0)    | -             | No                   |
+| `USER_CACHE_TTL_SECONDS`       | Seconds to cache a successful tenant user lookup | `86400`       | No                   |
+| `USER_CACHE_ERROR_TTL_SECONDS` | Seconds to cache a failed tenant user lookup (e.g. tenant or user not found) | `3600`        | No                   |
 | `VAULT_ENC_KEY`           | Encryption key for Vault                                        | -             | Yes (if using Vault) |
 
 ### Metrics
