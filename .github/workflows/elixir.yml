@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - "RELEASE_*"
   pull_request:
     branches:
       - main
