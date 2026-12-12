@@ -603,10 +603,11 @@ defmodule Supavisor.ClientHandler do
         {:backend_synced, _write_seq},
         :busy,
         %{
-          mode: :transaction,
+          mode: mode,
           stream_state: MessageStreamer.stream_state(in_flight_pkt: {_tag, _remaining_len})
         }
-      ) do
+      )
+      when mode in [:transaction, :session] do
     :keep_state_and_data
   end
 
@@ -1013,7 +1014,8 @@ defmodule Supavisor.ClientHandler do
 
   # Every write is announced, even one without tracked messages, so the DbHandler
   # can't be released while any of it is in flight.
-  defp maybe_expect_messages(%{mode: :transaction, db_connection: {_pool, db_pid, _sock}} = data) do
+  defp maybe_expect_messages(%{mode: mode, db_connection: {_pool, db_pid, _sock}} = data)
+       when mode in [:transaction, :session] do
     handler_state = MessageStreamer.stream_state(data.stream_state, :handler_state)
     {forwarded, handler_state} = FrontendMessageHandler.take_forwarded(handler_state)
     write_seq = data.write_seq + 1

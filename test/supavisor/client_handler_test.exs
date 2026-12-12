@@ -341,8 +341,19 @@ defmodule Supavisor.ClientHandlerTest do
       assert_received {:"$gen_cast", {:expect_messages, 5, []}}
     end
 
-    test "does not send an expectation in session mode", %{data: data} do
+    test "forwards the forwarded messages to the DbHandler in session mode", %{data: data} do
       data = %{data | mode: :session}
+
+      batch = <<?Q, 12::32, "SELECT 1">> <> <<?Q, 12::32, "SELECT 2">>
+
+      assert {:keep_state, _data} =
+               @subject.handle_event(:info, {:tcp, :sock, batch}, :busy, data)
+
+      assert_received {:"$gen_cast", {:expect_messages, 1, [?Q, ?Q]}}
+    end
+
+    test "does not send an expectation in proxy mode", %{data: data} do
+      data = %{data | mode: :proxy}
 
       batch = <<?Q, 12::32, "SELECT 1">> <> <<?Q, 12::32, "SELECT 2">>
 
@@ -451,6 +462,14 @@ defmodule Supavisor.ClientHandlerTest do
 
       refute_received {:released, _write_seq}
       refute_received {:"$gen_cast", {:checkin, _db_pid}}
+    end
+
+    test "stays busy in session mode while a message is partly forwarded", %{data: data} do
+      stream_state = MessageStreamer.stream_state(data.stream_state, in_flight_pkt: {?d, 10})
+      data = %{data | mode: :session, stream_state: stream_state}
+
+      assert :keep_state_and_data =
+               @subject.handle_event(:cast, {:backend_synced, 3}, :busy, data)
     end
   end
 

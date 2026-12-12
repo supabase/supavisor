@@ -145,6 +145,12 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
     MessageStreamer.handle_packets(stream_state, bin)
   end
 
+  # Only splits the stream into messages, so the DbHandler can follow the backend through them.
+  def process_client_packets(bin, :session, data) do
+    stream_state = MessageStreamer.update_state(data.stream_state, &%{&1 | translate?: false})
+    MessageStreamer.handle_packets(stream_state, bin)
+  end
+
   def process_client_packets(bin, _mode, data) do
     {:ok, data.stream_state, bin}
   end
