@@ -73,7 +73,7 @@ defmodule Supavisor.Health do
         true
 
       nodes ->
-        results = :erpc.multicall(nodes, fn -> :ok end, acceptable_erpc_latency)
+        results = :erpc.multicall(nodes, :erlang, :node, [], acceptable_erpc_latency)
 
         # If **any** other node returns replies within the timeout, we are good.
         nodes
