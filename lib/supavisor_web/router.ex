@@ -58,8 +58,11 @@ defmodule SupavisorWeb.Router do
     delete("/tenants/:external_id/network_bans", TenantController, :clear_network_bans)
 
     get("/tenants/:external_id/pools", PoolController, :index)
+    delete("/tenants/:external_id/pools", PoolController, :stop)
 
     get("/health", TenantController, :health)
+    get("/nodes", OpsController, :index)
+    post("/nodes/:nodehost/shutdown", OpsController, :shutdown_node)
     post("/rebalance", PoolController, :rebalance)
 
     get("/clusters/:alias", ClusterController, :show)
