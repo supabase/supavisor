@@ -2,14 +2,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  CONFLICT_LABEL,
+  MANUAL_LABEL,
   SKIP_LABEL,
   cleanSubject,
   hasApproval,
   isVersionBump,
+  manualComment,
   portedShas,
   releasePr,
   renderBody,
+  touchesWorkflows,
 } from "./forward_port.mjs";
 
 const A = "a".repeat(40);
@@ -25,9 +27,9 @@ test("releasePr picks the merged PR into the source branch and reads its labels"
   const pulls = [
     { number: 1, base: { ref: "main" }, merged_at: "x", labels: [] },
     { number: 2, base: { ref: "RELEASE_2_10" }, merged_at: null, labels: [] },
-    { number: 3, base: { ref: "RELEASE_2_10" }, merged_at: "x", labels: [{ name: SKIP_LABEL }, { name: CONFLICT_LABEL }] },
+    { number: 3, title: "fix: x", base: { ref: "RELEASE_2_10" }, merged_at: "x", labels: [{ name: SKIP_LABEL }, { name: MANUAL_LABEL }] },
   ];
-  assert.deepEqual(releasePr(pulls, "RELEASE_2_10"), { number: 3, skip: true, conflict: true });
+  assert.deepEqual(releasePr(pulls, "RELEASE_2_10"), { number: 3, title: "fix: x", skip: true, manual: true });
   assert.equal(releasePr(pulls.slice(0, 2), "RELEASE_2_10"), null);
 });
 
@@ -47,6 +49,20 @@ test("isVersionBump is true only for a VERSION-only change", () => {
   assert.equal(isVersionBump([]), false);
 });
 
+test("touchesWorkflows is true when any file is under .github/workflows", () => {
+  assert.equal(touchesWorkflows([".github/workflows/elixir.yml"]), true);
+  assert.equal(touchesWorkflows(["lib/a.ex", ".github/workflows/x.yml"]), true);
+  assert.equal(touchesWorkflows([".github/scripts/forward_port.mjs", "lib/a.ex"]), false);
+  assert.equal(touchesWorkflows([]), false);
+});
+
+test("manualComment explains the reason and the manual command", () => {
+  const workflow = manualComment({ sha: A, target: "main", reason: "workflow" });
+  assert.match(workflow, /changes `\.github\/workflows`/);
+  assert.match(workflow, new RegExp(`git cherry-pick -x ${A}`));
+  assert.match(manualComment({ sha: A, target: "main", reason: "conflict" }), /conflicts with `main`/);
+});
+
 test("cleanSubject drops the squash-merge PR suffix only", () => {
   assert.equal(cleanSubject("fix: thing (#1337)"), "fix: thing");
   assert.equal(cleanSubject("feat: add (2.10 backport)"), "feat: add (2.10 backport)");
@@ -59,9 +75,11 @@ test("renderBody lists each outcome and the -x lines for picked commits only", (
     results: [
       { sha: A, pr: 10, subject: "fix: picked", outcome: "picked" },
       { sha: B, pr: null, subject: "fix: direct push", outcome: "conflict" },
+      { sha: B, pr: 11, subject: "ci: runners", outcome: "workflow" },
     ],
   });
   assert.match(body, /### Picked\n\n- #10 fix: picked/);
+  assert.match(body, /### Changes `\.github\/workflows`: left out, port by hand\n\n- #11 ci: runners/);
   assert.match(body, /### Conflicts: left out, port by hand\n\n- `bbbbbbb` fix: direct push \(no PR\)/);
   assert.match(body, new RegExp(`\\(cherry picked from commit ${A}\\)`));
   assert.doesNotMatch(body, new RegExp(`\\(cherry picked from commit ${B}\\)`));

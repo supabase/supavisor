@@ -9,8 +9,10 @@
 //     or the cherry-pick comes out empty;
 //   - its PR has the "No forward port" label;
 //   - it only changes VERSION (release version bumps).
-// A commit that conflicts is left out. Its PR gets the "Forward-port: conflict"
-// label and one comment.
+// When VERSION is the only conflict, the job keeps main's VERSION and ports
+// the rest of the commit.
+// A commit that conflicts, or that changes .github/workflows, is left out for a
+// port by hand. Its PR gets the "Forward-port: manual" label and one comment.
 //
 // Each run rebuilds PORT_BRANCH from the current main and opens or updates one
 // PR. If someone else pushed to PORT_BRANCH (for example to fix a conflict),
@@ -21,7 +23,7 @@ import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const SKIP_LABEL = "No forward port";
-export const CONFLICT_LABEL = "Forward-port: conflict";
+export const MANUAL_LABEL = "Forward-port: manual";
 
 const CHERRY_PICK_LINE = /cherry picked from commit ([0-9a-f]{40})/g;
 
@@ -37,7 +39,7 @@ export function releasePr(pulls, source) {
   const pr = pulls.find((p) => p.base?.ref === source && p.merged_at);
   if (!pr) return null;
   const labels = new Set(pr.labels.map((l) => l.name));
-  return { number: pr.number, skip: labels.has(SKIP_LABEL), conflict: labels.has(CONFLICT_LABEL) };
+  return { number: pr.number, title: pr.title, skip: labels.has(SKIP_LABEL), manual: labels.has(MANUAL_LABEL) };
 }
 
 /**
@@ -57,6 +59,11 @@ export function isVersionBump(changedFiles) {
   return changedFiles.length === 1 && changedFiles[0] === "VERSION";
 }
 
+/** True when a commit changes a GitHub Actions workflow file. */
+export function touchesWorkflows(changedFiles) {
+  return changedFiles.some((file) => file.startsWith(".github/workflows/"));
+}
+
 /** Commit subject without the " (#123)" suffix that squash merges add. */
 export function cleanSubject(subject) {
   return subject.replace(/ \(#\d+\)$/, "");
@@ -65,6 +72,7 @@ export function cleanSubject(subject) {
 const SECTIONS = [
   ["picked", "Picked"],
   ["conflict", "Conflicts: left out, port by hand"],
+  ["workflow", "Changes `.github/workflows`: left out, port by hand"],
   ["skipped", `Skipped: \`${SKIP_LABEL}\` label`],
   ["bump", "Skipped: version bumps"],
   ["already", "Already on `{target}`"],
@@ -94,9 +102,14 @@ export function renderBody({ source, target, results }) {
   return lines.join("\n") + "\n";
 }
 
-export function conflictComment({ sha, target }) {
+/** The comment on a release PR that needs a port by hand. `reason`: "conflict" or "workflow". */
+export function manualComment({ sha, target, reason }) {
+  const why =
+    reason === "workflow"
+      ? `This PR changes \`.github/workflows\`, and the daily forward-port job has no permission to push workflow changes, so it left the PR out.`
+      : `This PR conflicts with \`${target}\`, so the daily forward-port job left it out.`;
   return (
-    `This PR conflicts with \`${target}\`, so the daily forward-port job left it out. ` +
+    `${why} ` +
     `Port it by hand with \`git cherry-pick -x ${sha}\` (add \`-m 1\` for a merge commit). ` +
     `If \`${target}\` does not need it, add the \`${SKIP_LABEL}\` label. ` +
     "The job finds manual ports by the `(cherry picked from commit …)` line."
@@ -199,19 +212,44 @@ async function main() {
 
   const commits = git(["rev-list", "--first-parent", "--reverse", `${baseline}..origin/${source}`]).split("\n").filter(Boolean);
   const results = [];
-  let conflictLabelReady = false;
+  let manualLabelReady = false;
+
+  // Label the release PR and comment once, unless an earlier run already did.
+  async function askForManualPort(pr, sha, reason) {
+    if (!pr || pr.manual) return;
+    if (!manualLabelReady) {
+      try {
+        await github.write("POST", "/labels", {
+          name: MANUAL_LABEL,
+          color: "D93F0B",
+          description: "The daily forward-port job could not port this PR to main; port it by hand",
+        });
+      } catch (err) {
+        if (err.status !== 422) throw err; // 422: the label already exists
+      }
+      manualLabelReady = true;
+    }
+    await github.write("POST", `/issues/${pr.number}/labels`, { labels: [MANUAL_LABEL] });
+    await github.write("POST", `/issues/${pr.number}/comments`, { body: manualComment({ sha, target, reason }) });
+  }
 
   for (const sha of commits) {
     const pr = releasePr(await github.read(`/commits/${sha}/pulls`), source);
-    const result = { sha, pr: pr?.number ?? null, subject: cleanSubject(git(["log", "-1", "--format=%s", sha])) };
+    // The PR title reads better than "Merge pull request #N from …" for merge commits.
+    const subject = pr?.title ?? cleanSubject(git(["log", "-1", "--format=%s", sha]));
+    const result = { sha, pr: pr?.number ?? null, subject };
     results.push(result);
+    const changedFiles = git(["diff", "--name-only", `${sha}^1`, sha]).split("\n").filter(Boolean);
 
     if (ported.has(sha)) {
       result.outcome = "already";
     } else if (pr?.skip) {
       result.outcome = "skipped";
-    } else if (isVersionBump(git(["diff", "--name-only", `${sha}^1`, sha]).split("\n").filter(Boolean))) {
+    } else if (isVersionBump(changedFiles)) {
       result.outcome = "bump";
+    } else if (touchesWorkflows(changedFiles)) {
+      result.outcome = "workflow";
+      await askForManualPort(pr, sha, "workflow");
     } else {
       const isMerge = git(["rev-list", "--parents", "-n1", sha]).split(" ").length > 2;
       const before = git(["rev-parse", "HEAD"]);
@@ -219,23 +257,22 @@ async function main() {
         git(["cherry-pick", "-x", "--empty=drop", ...(isMerge ? ["-m", "1"] : []), sha]);
         result.outcome = git(["rev-parse", "HEAD"]) === before ? "already" : "picked";
       } catch {
-        git(["cherry-pick", "--abort"]);
-        result.outcome = "conflict";
-        if (pr && !pr.conflict) {
-          if (!conflictLabelReady) {
-            try {
-              await github.write("POST", "/labels", {
-                name: CONFLICT_LABEL,
-                color: "D93F0B",
-                description: "The daily forward-port job could not cherry-pick this PR to main",
-              });
-            } catch (err) {
-              if (err.status !== 422) throw err; // 422: the label already exists
-            }
-            conflictLabelReady = true;
+        const unmerged = git(["diff", "--name-only", "--diff-filter=U"]).split("\n").filter(Boolean);
+        if (unmerged.length === 1 && unmerged[0] === "VERSION") {
+          // A release PR that also bumps VERSION: keep main's VERSION and port the rest.
+          git(["checkout", "--ours", "--", "VERSION"]);
+          git(["add", "VERSION"]);
+          if (gitSucceeds(["diff", "--cached", "--quiet"])) {
+            git(["cherry-pick", "--skip"]);
+            result.outcome = "already";
+          } else {
+            git(["-c", "core.editor=true", "cherry-pick", "--continue"]);
+            result.outcome = "picked";
           }
-          await github.write("POST", `/issues/${pr.number}/labels`, { labels: [CONFLICT_LABEL] });
-          await github.write("POST", `/issues/${pr.number}/comments`, { body: conflictComment({ sha, target }) });
+        } else {
+          git(["cherry-pick", "--abort"]);
+          result.outcome = "conflict";
+          await askForManualPort(pr, sha, "conflict");
         }
       }
     }
