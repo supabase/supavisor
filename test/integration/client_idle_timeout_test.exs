@@ -17,8 +17,19 @@ defmodule Supavisor.Integration.ClientIdleTimeoutTest do
     assert {:error, :closed} = :gen_tcp.recv(sock, 0, @idle_timeout_ms * 5)
   end
 
+  test "session mode doesn't count a client as idle while a pipelined query runs", %{
+    db_conf: db_conf
+  } do
+    sock = db_conf |> idle_tenant(:session) |> connect()
+
+    sleep_s = @idle_timeout_ms * 2 / 1000
+    :ok = :gen_tcp.send(sock, [query("SELECT 1"), query("SELECT pg_sleep(#{sleep_s})")])
+
+    assert recv_ready_for_query(sock, 2, "") == :ok
+  end
+
   # Creates a require_user tenant with client_idle_timeout set.
-  defp idle_tenant(db_conf) do
+  defp idle_tenant(db_conf, mode \\ :transaction) do
     suffix = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
     tenant_id = "idle_timeout_#{System.unique_integer([:positive])}_#{suffix}"
 
@@ -38,7 +49,7 @@ defmodule Supavisor.Integration.ClientIdleTimeoutTest do
             "db_password" => db_conf[:password],
             "pool_size" => 2,
             "max_clients" => 10,
-            "mode_type" => "transaction",
+            "mode_type" => Atom.to_string(mode),
             "is_manager" => true
           }
         ]
@@ -48,7 +59,7 @@ defmodule Supavisor.Integration.ClientIdleTimeoutTest do
 
     %{
       tenant: tenant_id,
-      port: Application.get_env(:supavisor, :proxy_port_transaction),
+      port: Application.get_env(:supavisor, :"proxy_port_#{mode}"),
       user: db_conf[:username],
       password: db_conf[:password]
     }
@@ -58,5 +69,23 @@ defmodule Supavisor.Integration.ClientIdleTimeoutTest do
     {:ok, sock} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
     ProtocolClient.authenticate(sock, "#{user}.#{tenant}", password)
     sock
+  end
+
+  defp query(sql), do: [?Q, <<byte_size(sql) + 5::32>>, sql, 0]
+
+  defp recv_ready_for_query(_sock, 0, _buf), do: :ok
+
+  defp recv_ready_for_query(sock, count, buf) do
+    case buf do
+      <<?Z, len::32, _::binary-size(len - 4), rest::binary>> ->
+        recv_ready_for_query(sock, count - 1, rest)
+
+      <<_tag, len::32, _::binary-size(len - 4), rest::binary>> ->
+        recv_ready_for_query(sock, count, rest)
+
+      partial ->
+        with {:ok, more} <- :gen_tcp.recv(sock, 0, @idle_timeout_ms * 5),
+             do: recv_ready_for_query(sock, count, partial <> more)
+    end
   end
 end

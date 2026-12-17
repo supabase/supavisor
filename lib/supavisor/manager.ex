@@ -309,18 +309,15 @@ defmodule Supavisor.Manager do
   end
 
   def handle_call({:unsubscribe, pid}, _from, state) do
-    case :ets.take(state.pid_to_ref, pid) do
+    case :ets.lookup(state.pid_to_ref, pid) do
       [{^pid, ref}] ->
-        :ets.delete(state.tid, ref)
         Process.demonitor(ref, [:flush])
+        {:reply, :ok, remove_subscriber(state, ref, pid)}
 
       [] ->
         Logger.warning("Unsubscribe: no entry found for #{inspect(pid)}")
+        {:reply, :ok, state}
     end
-
-    new_state = %{state | wait_ps: Enum.reject(state.wait_ps, &(&1 == pid))}
-
-    {:reply, :ok, maybe_complete_drain(new_state)}
   end
 
   def handle_call({:set_parameter_status, ps}, _, %{parameter_status: []} = state) do
@@ -451,13 +448,7 @@ defmodule Supavisor.Manager do
 
   @impl true
   def handle_info({:DOWN, ref, _, pid, _}, state) do
-    Process.cancel_timer(state.check_ref)
-    :ets.delete(state.tid, ref)
-    :ets.delete(state.pid_to_ref, pid)
-
-    state = maybe_complete_drain(state)
-
-    {:noreply, %{state | check_ref: check_subscribers()}}
+    {:noreply, remove_subscriber(state, ref, pid)}
   end
 
   def handle_info({:DB_HANDLER_DOWN, ref, _, _, _}, state) do
@@ -546,6 +537,34 @@ defmodule Supavisor.Manager do
 
   defp async_stop_sup(state) do
     Supavisor.async_stop(state.sup)
+  end
+
+  defp remove_subscriber(state, ref, pid) do
+    :ets.delete(state.tid, ref)
+    :ets.delete(state.pid_to_ref, pid)
+
+    state = %{state | wait_ps: Enum.reject(state.wait_ps, &(&1 == pid))}
+
+    state =
+      if :ets.info(state.tid, :size) == 0 do
+        restart_subscriber_check(state)
+      else
+        state
+      end
+
+    maybe_complete_drain(state)
+  end
+
+  defp restart_subscriber_check(state) do
+    Process.cancel_timer(state.check_ref)
+
+    receive do
+      :check_subscribers -> :ok
+    after
+      0 -> :ok
+    end
+
+    %{state | check_ref: check_subscribers()}
   end
 
   defp maybe_complete_drain(%{drain_caller: nil} = state), do: state

@@ -185,15 +185,14 @@ defmodule Supavisor.ClientHandler do
 
     # SSL negotiation, S/N/Error
     if tls_options do
-      :ok = HandlerHelpers.setopts(sock, active: false)
-
-      with :ok <- client_sock_send(data, "S", :handshake),
+      with :ok <- client_setopts(data, sock, active: false),
+           :ok <- client_sock_send(data, "S", :handshake),
            {:ok, ssl_sock} <-
              TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout),
-           {:ok, tls_info} <- client_tls_info(data, ssl_sock) do
-        socket = {:ssl, ssl_sock}
+           {:ok, tls_info} <- client_tls_info(data, ssl_sock),
+           socket = {:ssl, ssl_sock},
+           :ok <- client_setopts(data, socket, active: @switch_active_count) do
         Telem.client_tls_handshake(tls_info)
-        :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
         Logger.metadata(tls: true, tls_group: tls_info.group)
         {:keep_state, %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}}
       else
@@ -673,10 +672,11 @@ defmodule Supavisor.ClientHandler do
         {:backend_synced, _write_seq},
         :busy,
         %{
-          mode: :transaction,
+          mode: mode,
           stream_state: MessageStreamer.stream_state(in_flight_pkt: {_tag, _remaining_len})
         }
-      ) do
+      )
+      when mode in [:transaction, :session] do
     :keep_state_and_data
   end
 
@@ -1083,7 +1083,8 @@ defmodule Supavisor.ClientHandler do
 
   # Every write is announced, even one without tracked messages, so the DbHandler
   # can't be released while any of it is in flight.
-  defp maybe_expect_messages(%{mode: :transaction, db_connection: {_pool, db_pid, _sock}} = data) do
+  defp maybe_expect_messages(%{mode: mode, db_connection: {_pool, db_pid, _sock}} = data)
+       when mode in [:transaction, :session] do
     handler_state = MessageStreamer.stream_state(data.stream_state, :handler_state)
     {forwarded, handler_state} = FrontendMessageHandler.take_forwarded(handler_state)
     write_seq = data.write_seq + 1
@@ -1149,6 +1150,17 @@ defmodule Supavisor.ClientHandler do
       {:error, reason} ->
         {:error,
          %ClientSocketClosedError{mode: data.mode, client_state: client_state, reason: reason}}
+    end
+  end
+
+  defp client_setopts(data, sock, opts) do
+    case HandlerHelpers.setopts(sock, opts) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         %ClientSocketClosedError{mode: data.mode, client_state: :handshake, reason: reason}}
     end
   end
 
