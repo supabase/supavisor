@@ -31,6 +31,15 @@ defmodule Supavisor.Protocol.StartupOptionsTest do
       assert StartupOptions.encode(%{"z --client_ip" => "10.0.0.1"}) ==
                "--z\\ --client_ip=10.0.0.1"
     end
+
+    test "drops options whose name contains =" do
+      assert StartupOptions.encode(%{"client_ip=10.0.0.1" => "x", "jit" => "on"}) == "--jit=on"
+    end
+
+    test "drops options whose name or value contains NUL" do
+      opts = %{"a\0b" => "x", "z" => "1\0options\0--client_ip=10.0.0.1", "jit" => "on"}
+      assert StartupOptions.encode(opts) == "--jit=on"
+    end
   end
 
   describe "parse/1 roundtrips with encode/1" do

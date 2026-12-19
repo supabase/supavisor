@@ -234,8 +234,26 @@ defmodule Supavisor.Protocol.StartupOptions do
   def encode(opts) when opts == %{}, do: ""
 
   def encode(opts) do
-    Enum.map_join(opts, " ", fn {name, value} -> "--#{escape(name)}=#{escape(value)}" end)
+    opts
+    |> Enum.filter(&valid_option?/1)
+    |> Enum.map_join(" ", fn {name, value} -> "--#{escape(name)}=#{escape(value)}" end)
   end
+
+  @doc """
+  Checks that an option can be expressed in the `options` string.
+
+  ## Examples
+
+      iex> Supavisor.Protocol.StartupOptions.valid_option?({"search_path", "a=b"})
+      true
+
+      iex> Supavisor.Protocol.StartupOptions.valid_option?({"client_ip=10.0.0.1", "x"})
+      false
+
+  """
+  @spec valid_option?({String.t(), String.t()}) :: boolean()
+  def valid_option?({name, value}),
+    do: not String.contains?(name, ["=", <<0>>]) and not String.contains?(value, <<0>>)
 
   defp escape(value) do
     :binary.replace(value, @escape_targets, <<"\\">>, [:global, {:insert_replaced, 1}])

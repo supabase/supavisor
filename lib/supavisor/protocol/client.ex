@@ -41,7 +41,8 @@ defmodule Supavisor.Protocol.Client do
             if map_size(parsed) > 0 do
               {k, parsed}
             else
-              {k, URI.decode_query(v, %{}, :rfc3986)}
+              decoded = URI.decode_query(v, %{}, :rfc3986)
+              {k, Map.filter(decoded, &Supavisor.Protocol.StartupOptions.valid_option?/1)}
             end
 
           [k, v] ->
