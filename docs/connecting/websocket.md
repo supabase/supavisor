@@ -18,5 +18,5 @@ const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [id])
 
 ## Notes
 
-- Supavisor assumes `/v2` is served over HTTPS.
+- Supavisor assumes `/v2` is served over HTTPS, so Postgres-level TLS (`SSLRequest`) isn't supported over the WebSocket.
 - Tenants can't be selected by SNI.

@@ -5,10 +5,11 @@ defmodule SupavisorWeb.WsProxy do
   """
 
   require Logger
+  require Supavisor.Protocol.Server, as: Server
+
   alias Supavisor.ClientHandler.Checks
   alias Supavisor.HandlerHelpers
   alias Supavisor.Protocol.Client
-  alias Supavisor.Protocol.Server
   alias Supavisor.Protocol.StartupOptions
   alias Supavisor.Tenants
   @behaviour Plug
@@ -76,34 +77,32 @@ defmodule SupavisorWeb.WsProxy do
 
   def filter_pass_pkt(bin), do: bin
 
+  defp local_startup(Server.cancel_message(_pid, _key) = packet, _client_ip) do
+    {:ok, internal_port(nil), packet}
+  end
+
   # Adds the client's IP and TLS status to the startup message.
   defp local_startup(<<_len::32, protocol::binary-4, _::binary>> = packet, client_ip) do
-    case Client.decode_startup_packet(packet) do
-      {:ok, %{payload: payload}} ->
-        with :ok <- check_address_allowed(payload, client_ip) do
-          options =
-            payload
-            |> Map.get("options", %{})
-            |> Map.merge(%{
-              "client_ip" => client_ip |> :inet.ntoa() |> to_string(),
-              # HTTPS is enforced at the infra layer, so clients always use TLS.
-              "client_tls" => "true"
-            })
+    with {:ok, %{payload: payload}} <- Client.decode_startup_packet(packet),
+         :ok <- check_address_allowed(payload, client_ip) do
+      options =
+        payload
+        |> Map.get("options", %{})
+        |> Map.merge(%{
+          "client_ip" => client_ip |> :inet.ntoa() |> to_string(),
+          # HTTPS is enforced at the infra layer, so clients always use TLS.
+          "client_tls" => "true"
+        })
 
-          params =
-            payload
-            |> Map.put("options", StartupOptions.encode(options))
-            |> Enum.map(fn {key, value} -> [key, 0, value, 0] end)
+      params =
+        payload
+        |> Map.put("options", StartupOptions.encode(options))
+        |> Enum.map(fn {key, value} -> [key, 0, value, 0] end)
 
-          body = IO.iodata_to_binary([protocol, params, 0])
+      body = IO.iodata_to_binary([protocol, params, 0])
 
-          {:ok, internal_port({payload["user"], payload["database"]}),
-           [<<byte_size(body) + 4::32>>, body]}
-        end
-
-      # Not a startup message.
-      {:error, _} ->
-        {:ok, internal_port(nil), packet}
+      {:ok, internal_port({payload["user"], payload["database"]}),
+       [<<byte_size(body) + 4::32>>, body]}
     end
   end
 

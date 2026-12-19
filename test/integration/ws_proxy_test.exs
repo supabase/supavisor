@@ -34,6 +34,33 @@ defmodule Supavisor.Integration.WsProxyTest do
     assert error =~ "ECIRCUITBREAKER"
   end
 
+  test "the client's options can't override its IP", %{user: user, database: database} do
+    key = {@tenant, "10.0.0.1"}
+    Supavisor.CircuitBreaker.open_local(key, :auth_error, System.system_time(:second) + 60)
+    on_exit(fn -> Supavisor.CircuitBreaker.clear(key, :auth_error) end)
+
+    for options <- [
+          "--z\\ --client_ip=10.0.0.2",
+          "client_ip%3D10.0.0.2=x",
+          "z=1%00options%00--client_ip=10.0.0.2"
+        ] do
+      params = [{"user", "#{user}.#{@tenant}"}, {"database", database}, {"options", options}]
+      start(params, {10, 0, 0, 1})
+      assert_receive {:tcp, _, <<?E, _::binary>> = error}
+      assert error =~ "ECIRCUITBREAKER"
+    end
+  end
+
+  test "refuses a first packet that isn't a startup message" do
+    ssl_request = <<8::32, 1234::16, 5679::16>>
+    state = %{WsProxy.init([]) | client_ip: {127, 0, 0, 1}}
+
+    assert {[{:binary, error}, :close], _state} =
+             WsProxy.websocket_handle({:binary, ssl_request}, state)
+
+    assert IO.iodata_to_binary(error) =~ "ESTARTUPMESSAGE"
+  end
+
   test "checks the tenant's allow list", %{user: user, database: database} do
     db_conf = Application.get_env(:supavisor, Supavisor.Repo)
     tenant = "ws_allow_list_#{System.unique_integer([:positive])}"
