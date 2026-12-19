@@ -42,6 +42,21 @@ defmodule Supavisor.Protocol.StartupOptionsTest do
     end
   end
 
+  describe "parse/1" do
+    test "keeps the last value of a repeated option" do
+      assert StartupOptions.parse("--jit=on -c jit=off") == %{"jit" => "off"}
+    end
+
+    test "doesn't fall back to query-string options when any option parses" do
+      assert StartupOptions.parse("--jit=on search_path=public") == %{"jit" => "on"}
+    end
+
+    test "falls back to query-string options, dropping ones that can't be expressed" do
+      assert StartupOptions.parse("search_path=a%3Db&client_ip%3D10.0.0.1=x&z=1%00options") ==
+               %{"search_path" => "a=b"}
+    end
+  end
+
   describe "parse/1 roundtrips with encode/1" do
     test "name with whitespace doesn't split into another option" do
       opts = %{"z --client_ip" => "10.0.0.1"}

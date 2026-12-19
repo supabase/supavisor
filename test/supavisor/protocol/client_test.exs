@@ -45,15 +45,6 @@ defmodule Supavisor.Protocol.ClientTest do
               %Supavisor.Errors.StartupMessageError{reason: :bad_startup_payload, payload: ""}}
   end
 
-  test "decode_startup_packet/1 drops query-string options that can't be expressed" do
-    options = "search_path=a%3Db&client_ip%3D10.0.0.1=x&a%00b=x&z=1%00options"
-    payload = <<"user", 0, "postgres", 0, "options", 0, options::binary, 0, 0>>
-    input = <<byte_size(payload) + 8::32, 0, 3, 0, 0, payload::binary>>
-
-    assert {:ok, packet} = Client.decode_startup_packet(input)
-    assert packet.payload["options"] == %{"search_path" => "a=b"}
-  end
-
   test "decode_startup_packet/1 keeps an empty value in the last parameter" do
     payload = <<"user", 0, "postgres", 0, "application_name", 0, 0, 0>>
     input = <<byte_size(payload) + 8::32, 0, 3, 0, 0, payload::binary>>

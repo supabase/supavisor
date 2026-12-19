@@ -23,12 +23,19 @@ defmodule Supavisor.Protocol.StartupOptions do
       iex> Supavisor.Protocol.StartupOptions.parse("--search_path=public")
       %{"search_path" => "public"}
 
+      iex> Supavisor.Protocol.StartupOptions.parse("search_path=public&jit=on")
+      %{"search_path" => "public", "jit" => "on"}
+
   """
   @spec parse(String.t()) :: map()
   def parse(str) do
-    str
-    |> tokenize()
-    |> parse_tokens(%{})
+    case str |> tokenize() |> parse_tokens(%{}) do
+      parsed when map_size(parsed) > 0 ->
+        parsed
+
+      _ ->
+        str |> URI.decode_query(%{}, :rfc3986) |> Map.filter(&valid_option?/1)
+    end
   end
 
   # Tokenize by whitespace, handling backslash escapes
@@ -239,20 +246,8 @@ defmodule Supavisor.Protocol.StartupOptions do
     |> Enum.map_join(" ", fn {name, value} -> "--#{escape(name)}=#{escape(value)}" end)
   end
 
-  @doc """
-  Checks that an option can be expressed in the `options` string.
-
-  ## Examples
-
-      iex> Supavisor.Protocol.StartupOptions.valid_option?({"search_path", "a=b"})
-      true
-
-      iex> Supavisor.Protocol.StartupOptions.valid_option?({"client_ip=10.0.0.1", "x"})
-      false
-
-  """
-  @spec valid_option?({String.t(), String.t()}) :: boolean()
-  def valid_option?({name, value}),
+  # NUL ends the startup parameter and "=" ends the name.
+  defp valid_option?({name, value}),
     do: not String.contains?(name, ["=", <<0>>]) and not String.contains?(value, <<0>>)
 
   defp escape(value) do
