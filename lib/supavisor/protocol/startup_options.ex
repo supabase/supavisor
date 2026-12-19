@@ -219,7 +219,7 @@ defmodule Supavisor.Protocol.StartupOptions do
   @doc """
   Encodes a map of GUC settings into a PostgreSQL startup `options` string.
 
-  All `isspace()` characters and backslashes in values are backslash-escaped per `pg_split_opts`.
+  All `isspace()` characters and backslashes in names and values are backslash-escaped per `pg_split_opts`.
 
   ## Examples
 
@@ -234,10 +234,10 @@ defmodule Supavisor.Protocol.StartupOptions do
   def encode(opts) when opts == %{}, do: ""
 
   def encode(opts) do
-    Enum.map_join(opts, " ", fn {name, value} -> "--#{name}=#{escape_value(value)}" end)
+    Enum.map_join(opts, " ", fn {name, value} -> "--#{escape(name)}=#{escape(value)}" end)
   end
 
-  defp escape_value(value) do
+  defp escape(value) do
     :binary.replace(value, @escape_targets, <<"\\">>, [:global, {:insert_replaced, 1}])
   end
 end

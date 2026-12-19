@@ -26,9 +26,19 @@ defmodule Supavisor.Protocol.StartupOptionsTest do
     test "escapes tabs in values" do
       assert StartupOptions.encode(%{"search_path" => "a\tb"}) == "--search_path=a\\\tb"
     end
+
+    test "escapes whitespace and backslashes in names" do
+      assert StartupOptions.encode(%{"z --client_ip" => "10.0.0.1"}) ==
+               "--z\\ --client_ip=10.0.0.1"
+    end
   end
 
   describe "parse/1 roundtrips with encode/1" do
+    test "name with whitespace doesn't split into another option" do
+      opts = %{"z --client_ip" => "10.0.0.1"}
+      assert opts == opts |> StartupOptions.encode() |> StartupOptions.parse()
+    end
+
     test "simple value" do
       opts = %{"search_path" => "public"}
       assert opts == opts |> StartupOptions.encode() |> StartupOptions.parse()
