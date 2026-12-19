@@ -46,6 +46,10 @@ config :supavisor, SupavisorWeb.Endpoint,
   http: [
     port: String.to_integer(System.get_env("PORT") || "4000"),
     compress: true,
+    # Cowboy 2.21 resets idle keep-alive connections when request_timeout fires and
+    # drops response data still queued. Keep it above the 2m metrics scrape timeout so
+    # slow clients get the whole /metrics body.
+    protocol_options: [request_timeout: 150_000],
     transport_options: [
       max_connections: String.to_integer(System.get_env("MAX_CONNECTIONS") || "1000"),
       num_acceptors: String.to_integer(System.get_env("NUM_ACCEPTORS") || "100"),
@@ -229,7 +233,15 @@ config :supavisor,
   tls_handshake_queue_target_ms:
     System.get_env("TLS_HANDSHAKE_QUEUE_TARGET_MS", "100") |> String.to_integer(),
   tls_handshake_queue_interval_ms:
-    System.get_env("TLS_HANDSHAKE_QUEUE_INTERVAL_MS", "1000") |> String.to_integer()
+    System.get_env("TLS_HANDSHAKE_QUEUE_INTERVAL_MS", "1000") |> String.to_integer(),
+  user_cache_ttl:
+    System.get_env("USER_CACHE_TTL_SECONDS", "86400")
+    |> String.to_integer()
+    |> :timer.seconds(),
+  user_cache_error_ttl:
+    System.get_env("USER_CACHE_ERROR_TTL_SECONDS", "3600")
+    |> String.to_integer()
+    |> :timer.seconds()
 
 if config_env() != :test do
   trusted_issuer =
@@ -392,9 +404,6 @@ config :supavisor,
   logger_burst_limit_max_count: burst_limit_max_count,
   logger_burst_limit_window_time: burst_limit_window_time
 
-config :logger,
-  backends: [:console]
-
 if System.get_env("LOGS_ENGINE") == "logflare" do
   if !System.get_env("LOGFLARE_API_KEY") or !System.get_env("LOGFLARE_SOURCE_ID") do
     raise """
@@ -403,6 +412,5 @@ if System.get_env("LOGS_ENGINE") == "logflare" do
     """
   end
 
-  config :logger,
-    backends: [LogflareLogger.HttpBackend]
+  config :supavisor, logger_backends: [LogflareLogger.HttpBackend]
 end

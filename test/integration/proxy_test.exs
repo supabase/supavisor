@@ -1,8 +1,10 @@
 defmodule Supavisor.Integration.ProxyTest do
   use Supavisor.DataCase, async: false
 
-  require Logger
+  require Record
   require Supavisor
+
+  Record.defrecordp(:sslsocket, Record.extract(:sslsocket, from_lib: "ssl/src/ssl_api.hrl"))
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Postgrex, as: P
@@ -1146,7 +1148,7 @@ defmodule Supavisor.Integration.ProxyTest do
     {:ok, _auth_response} = :ssl.recv(ssl_socket, 0, 5000)
 
     # Get underlying TCP socket and send malformed data to trigger a FATAL alert from server
-    {:sslsocket, {:gen_tcp, tcp_port, _tls_sender, _opts}, _pids} = ssl_socket
+    sslsocket(socket_handle: tcp_port, transport_cb: :gen_tcp) = ssl_socket
 
     # Send garbage data directly to TCP socket to corrupt the TLS stream
     # This will cause the server to send a FATAL alert (Bad Record MAC or Decode Error)
@@ -1197,6 +1199,35 @@ defmodule Supavisor.Integration.ProxyTest do
 
     # For no_warm_pool_user, pool should be empty after disconnect
     assert count_pool_workers(tenant_id) == 0
+  end
+
+  test "logs the exit reason when a checkout retries after a DbHandler exit" do
+    db_conf = Application.get_env(:supavisor, Repo)
+
+    dead_pid = spawn(fn -> :ok end)
+    ref = Process.monitor(dead_pid)
+    assert_receive {:DOWN, ^ref, :process, ^dead_pid, :normal}
+
+    :meck.new(:poolboy, [:passthrough])
+    :meck.expect(:poolboy, :checkout, 3, :meck.seq([dead_pid, :meck.passthrough()]))
+
+    connection_opts =
+      Keyword.merge(db_conf,
+        username: db_conf[:username] <> ".proxy_tenant1",
+        port: Application.get_env(:supavisor, :proxy_port_session)
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, conn} = single_connection(connection_opts)
+        assert [%P.Result{rows: [["1"]]}] = P.SimpleConnection.call(conn, {:query, "select 1;"})
+      end)
+
+    assert log =~
+             "ClientHandler: DbHandler exited during checkout, retrying (attempt 1): " <>
+               "#{inspect(dead_pid)} :noproc"
+  after
+    :meck.unload(:poolboy)
   end
 
   test "cleanup resets session state in session mode" do

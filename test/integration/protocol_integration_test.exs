@@ -158,6 +158,32 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
       :ssl.close(ssl)
     end
 
+    test "looks up the tenant by SNI hostname", ctx do
+      sni_hostname = "direct-ssl-sni.example.com"
+
+      {1, _} =
+        Supavisor.Repo.update_all(
+          from(t in Supavisor.Tenants.Tenant, where: t.external_id == ^List.first(@tenants)),
+          set: [sni_hostname: sni_hostname]
+        )
+
+      {:ok, ssl} =
+        direct_ssl_connect(ctx.port,
+          alpn_advertised_protocols: ["postgresql"],
+          server_name_indication: String.to_charlist(sni_hostname)
+        )
+
+      username = ctx.db_conf[:username]
+      send_startup(:ssl, ssl, %{ctx | username: username})
+      auth_tail = do_scram_exchange(:ssl, ssl, username, ctx.db_conf[:password])
+      recv_until_ready_for_query(:ssl, ssl, auth_tail)
+
+      :ok = :ssl.send(ssl, :pgo_protocol.encode_query_message("SELECT 1"))
+      {:ok, data} = :ssl.recv(ssl, 0, 5000)
+      assert_data_row(data)
+      :ssl.close(ssl)
+    end
+
     test "rejects a client that doesn't use ALPN", ctx do
       # The server logs the rejection as soon as the handshake completes, so the
       # connection has to be opened inside the capture.
@@ -445,7 +471,7 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
     assert Enum.any?(pkts, &match?(<<?D, _::binary>>, &1))
   end
 
-  defp recv_until_ready_for_query(transport \\ :gen_tcp, sock, buf) do
+  defp recv_until_ready_for_query(transport, sock, buf) do
     {pkts, rest} = Supavisor.Protocol.split_pkts(buf)
 
     if Enum.any?(pkts, &match?(<<?Z, _::binary>>, &1)) do

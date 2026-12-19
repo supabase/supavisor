@@ -9,7 +9,6 @@ defmodule Supavisor.ClientHandler do
 
   require Logger
 
-  require Record
   require Supavisor
 
   @behaviour :ranch_protocol
@@ -78,7 +77,7 @@ defmodule Supavisor.ClientHandler do
   }
 
   require Supavisor.Protocol.Server, as: Server
-  require Supavisor.Protocol.PreparedStatements, as: PreparedStatements
+  alias Supavisor.Protocol.PreparedStatements
 
   @impl true
   def start_link(ref, transport, opts) do
@@ -186,15 +185,16 @@ defmodule Supavisor.ClientHandler do
 
     # SSL negotiation, S/N/Error
     if tls_options do
-      :ok = HandlerHelpers.setopts(sock, active: false)
-
-      with :ok <- client_sock_send(data, "S", :handshake),
+      with :ok <- client_setopts(data, sock, active: false),
+           :ok <- client_sock_send(data, "S", :handshake),
            {:ok, ssl_sock} <-
-             TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout) do
-        socket = {:ssl, ssl_sock}
-        :ok = HandlerHelpers.setopts(socket, active: @switch_active_count)
-        Logger.metadata(tls: true)
-        {:keep_state, %{data | sock: socket, ssl: true}}
+             TLSHandshake.handshake(elem(sock, 1), tls_options, @ssl_handshake_timeout),
+           {:ok, tls_info} <- client_tls_info(data, ssl_sock),
+           socket = {:ssl, ssl_sock},
+           :ok <- client_setopts(data, socket, active: @switch_active_count) do
+        Telem.client_tls_handshake(tls_info)
+        Logger.metadata(tls: true, tls_group: tls_info.group)
+        {:keep_state, %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}}
       else
         {:error, %ClientSocketClosedError{} = exception} ->
           Error.terminate_with_error(data, exception, :handshake)
@@ -247,10 +247,12 @@ defmodule Supavisor.ClientHandler do
         # TLS connection process when `:ssl.handshake/3` takes over the socket.
         with :ok <- HandlerHelpers.setopts(sock, active: false),
              send(self(), {:tcp, port, receive_tcp_buffered(port, client_hello)}),
-             {:ok, ssl_sock} <- :ssl.handshake(port, opts, @ssl_handshake_timeout) do
+             {:ok, ssl_sock} <- :ssl.handshake(port, opts, @ssl_handshake_timeout),
+             {:ok, tls_info} <- client_tls_info(data, ssl_sock) do
           socket = {:ssl, ssl_sock}
-          data = %{data | sock: socket, ssl: true}
-          Logger.metadata(tls: true)
+          Telem.client_tls_handshake(tls_info)
+          data = %{data | sock: socket, ssl: true, sni_hostname: tls_info.sni_hostname}
+          Logger.metadata(tls: true, tls_group: tls_info.group)
 
           case :ssl.negotiated_protocol(ssl_sock) do
             {:ok, @alpn_protocol} ->
@@ -265,6 +267,9 @@ defmodule Supavisor.ClientHandler do
               )
           end
         else
+          {:error, %ClientSocketClosedError{} = exception} ->
+            Error.terminate_with_error(data, exception, :handshake)
+
           {:error, reason} ->
             Error.terminate_with_error(data, %SslHandshakeError{reason: reason}, :handshake)
         end
@@ -298,7 +303,7 @@ defmodule Supavisor.ClientHandler do
         :internal,
         {:hello, %StartupParams{} = startup_params},
         :handshake,
-        %{sock: sock} = data
+        data
       ) do
     %StartupParams{
       type: type,
@@ -314,8 +319,6 @@ defmodule Supavisor.ClientHandler do
       invalid_options: invalid_options,
       unknown_options: unknown_options
     } = startup_params
-
-    sni_hostname = HandlerHelpers.try_get_sni(sock)
 
     # When receiving a proxied connection on a local listener, client_tls and
     # client_ip carry the original client's TLS status and IP address (the socket
@@ -344,7 +347,7 @@ defmodule Supavisor.ClientHandler do
       tls: effective_ssl
     )
 
-    case Tenants.get_user_cache(type, user, tenant_or_alias, sni_hostname) do
+    case Tenants.get_user_cache(type, user, tenant_or_alias, data.sni_hostname) do
       {:ok, info} ->
         upstream_tls = upstream_tls(info.tenant, effective_ssl)
 
@@ -669,10 +672,11 @@ defmodule Supavisor.ClientHandler do
         {:backend_synced, _write_seq},
         :busy,
         %{
-          mode: :transaction,
+          mode: mode,
           stream_state: MessageStreamer.stream_state(in_flight_pkt: {_tag, _remaining_len})
         }
-      ) do
+      )
+      when mode in [:transaction, :session] do
     :keep_state_and_data
   end
 
@@ -1043,10 +1047,11 @@ defmodule Supavisor.ClientHandler do
       Telem.pool_checkout_time(System.monotonic_time(:microsecond) - start, data.id, same_box)
       {:ok, {data.pool, db_pid, db_sock}}
     else
-      {:error, %Supavisor.Errors.DbHandlerExitedError{}} ->
+      {:error, %DbHandlerExitedError{pid: pid, reason: reason}} ->
         if attempt < @max_checkout_retries do
           Logger.warning(
-            "ClientHandler: DbHandler exited during checkout, retrying (attempt #{attempt + 1})"
+            "ClientHandler: DbHandler exited during checkout, retrying (attempt #{attempt + 1}): " <>
+              "#{inspect(pid)} #{inspect(reason)}"
           )
 
           maybe_checkout(event, data, attempt + 1)
@@ -1078,7 +1083,8 @@ defmodule Supavisor.ClientHandler do
 
   # Every write is announced, even one without tracked messages, so the DbHandler
   # can't be released while any of it is in flight.
-  defp maybe_expect_messages(%{mode: :transaction, db_connection: {_pool, db_pid, _sock}} = data) do
+  defp maybe_expect_messages(%{mode: mode, db_connection: {_pool, db_pid, _sock}} = data)
+       when mode in [:transaction, :session] do
     handler_state = MessageStreamer.stream_state(data.stream_state, :handler_state)
     {forwarded, handler_state} = FrontendMessageHandler.take_forwarded(handler_state)
     write_seq = data.write_seq + 1
@@ -1144,6 +1150,28 @@ defmodule Supavisor.ClientHandler do
       {:error, reason} ->
         {:error,
          %ClientSocketClosedError{mode: data.mode, client_state: client_state, reason: reason}}
+    end
+  end
+
+  defp client_setopts(data, sock, opts) do
+    case HandlerHelpers.setopts(sock, opts) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         %ClientSocketClosedError{mode: data.mode, client_state: :handshake, reason: reason}}
+    end
+  end
+
+  defp client_tls_info(data, ssl_sock) do
+    case HandlerHelpers.tls_info(ssl_sock) do
+      {:ok, tls_info} ->
+        {:ok, tls_info}
+
+      {:error, reason} ->
+        {:error,
+         %ClientSocketClosedError{mode: data.mode, client_state: :handshake, reason: reason}}
     end
   end
 

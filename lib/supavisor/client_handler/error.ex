@@ -7,7 +7,6 @@ defmodule Supavisor.ClientHandler.Error do
   alias Supavisor.{HandlerHelpers, Monitoring.Telem, Protocol.Server}
   alias Supavisor.Errors.ClientSocketClosedError
 
-  require Supavisor.Protocol.PreparedStatements, as: PreparedStatements
   require Logger
 
   @type context :: :handshake | :authenticated

@@ -29,7 +29,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
     Protocol.StartupOptions
   }
 
-  require Supavisor.Protocol.PreparedStatements, as: PreparedStatements
+  alias Supavisor.Protocol.PreparedStatements
 
   @type packet_processing_result ::
           {:ok, MessageStreamer.stream_state(), [PreparedStatements.handled_pkt()] | binary()}
@@ -143,6 +143,12 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
         }
       )
 
+    MessageStreamer.handle_packets(stream_state, bin)
+  end
+
+  # Only splits the stream into messages, so the DbHandler can follow the backend through them.
+  def process_client_packets(bin, :session, data) do
+    stream_state = MessageStreamer.update_state(data.stream_state, &%{&1 | translate?: false})
     MessageStreamer.handle_packets(stream_state, bin)
   end
 

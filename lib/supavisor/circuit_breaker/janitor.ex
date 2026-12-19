@@ -4,7 +4,6 @@ defmodule Supavisor.CircuitBreaker.Janitor do
   """
 
   use GenServer
-  require Logger
 
   @cleanup_interval :timer.minutes(5)
 

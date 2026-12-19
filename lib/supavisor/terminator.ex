@@ -8,8 +8,6 @@ defmodule Supavisor.Terminator do
   """
   use GenServer, shutdown: :timer.seconds(5)
 
-  require Logger
-
   alias Supavisor.Manager
 
   def start_link(args) do

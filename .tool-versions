@@ -1,4 +1,4 @@
 rust 1.84.1
-elixir 1.18.5-otp-27
+elixir 1.20.5-otp-29
 nodejs 19.9.0
-erlang 27.3.4.19
+erlang 29.1.3

@@ -948,7 +948,7 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
   defp chunks(bin, size) when byte_size(bin) <= size, do: [bin]
 
   defp chunks(bin, size) do
-    <<chunk::binary-size(size), rest::binary>> = bin
+    <<chunk::binary-size(^size), rest::binary>> = bin
     [chunk | chunks(rest, size)]
   end
 

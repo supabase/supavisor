@@ -3,7 +3,6 @@ defmodule Supavisor.SynHandlerTest do
   import ExUnit.CaptureLog
   import Supavisor.Asserts, only: [assert_eventually: 1]
   import Supavisor.Support.ClientAuthenticationHelpers, only: [seed_cache: 2]
-  require Logger
   require Supavisor
   alias Ecto.Adapters.SQL.Sandbox
   alias Supavisor.ClientAuthentication

@@ -107,13 +107,17 @@ defmodule Supavisor.Tenants do
     cache_key = {:user_cache, type, user, external_id, sni_hostname}
 
     case Cachex.fetch(Supavisor.Cache, cache_key, fn _key ->
-           {:commit, {:cached, get_user(type, user, external_id, sni_hostname)},
-            ttl: :timer.hours(24)}
+           result = get_user(type, user, external_id, sni_hostname)
+           {:commit, {:cached, result}, ttl: user_cache_ttl(result)}
          end) do
       {_, {:cached, value}} -> value
       {_, {:cached, value}, _} -> value
     end
   end
+
+  defp user_cache_ttl({:ok, _}), do: Application.fetch_env!(:supavisor, :user_cache_ttl)
+
+  defp user_cache_ttl({:error, _}), do: Application.fetch_env!(:supavisor, :user_cache_error_ttl)
 
   @spec get_user(atom(), String.t(), String.t() | nil, String.t() | nil) ::
           {:ok, map()}

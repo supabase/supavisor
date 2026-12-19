@@ -95,6 +95,27 @@ defmodule Supavisor.Monitoring.Telem do
     telemetry_execute([:supavisor, :client, :error], %{}, %{code: code, mode: mode, local: local})
   end
 
+  @doc """
+  Takes the connection information of a client's TLS handshake, as returned by
+  `Supavisor.HandlerHelpers.tls_info/1`.
+  """
+  @spec client_tls_handshake(map()) :: :ok
+  if @disabled do
+    def client_tls_handshake(_info), do: :ok
+  else
+    def client_tls_handshake(info) do
+      :telemetry.execute(
+        [:supavisor, :client, :tls, :handshake],
+        %{},
+        %{
+          version: info.protocol,
+          cipher_suite: List.to_string(:ssl.suite_to_str(info.selected_cipher_suite)),
+          group: info.group
+        }
+      )
+    end
+  end
+
   @spec client_connection_request(integer(), :ok | :error, map()) :: :ok | nil
   def client_connection_request(start, outcome, tags) do
     telemetry_execute(

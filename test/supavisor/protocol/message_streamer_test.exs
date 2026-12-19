@@ -252,7 +252,7 @@ defmodule Supavisor.Protocol.MessageStreamerTest do
   end
 
   defp chunk_binary(binary, chunk_size) do
-    <<chunk::binary-size(chunk_size), rest::binary>> = binary
+    <<chunk::binary-size(^chunk_size), rest::binary>> = binary
     [chunk | chunk_binary(rest, chunk_size)]
   end
 end

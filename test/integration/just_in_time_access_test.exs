@@ -2,7 +2,6 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
   use Supavisor.JITDockerComposeCase, async: false
   use SupavisorWeb.ConnCase
 
-  require Logger
   alias Ecto.Adapters.SQL.Sandbox
   alias Postgrex, as: P
   alias Supavisor.Support.{Cluster, SSLHelper}

@@ -231,6 +231,13 @@ defmodule Supavisor.PromEx.Plugins.Tenant do
           tags: [:mode]
         ),
         counter(
+          [:supavisor, :client, :tls, :handshakes],
+          event_name: [:supavisor, :client, :tls, :handshake],
+          description:
+            "The total number of completed client TLS handshakes, tagged with the negotiated TLS version, cipher suite and key exchange group.",
+          tags: [:version, :cipher_suite, :group]
+        ),
+        counter(
           [:supavisor, :client, :errors],
           event_name: [:supavisor, :client, :error],
           description: "The total number of errors that terminated a client connection.",

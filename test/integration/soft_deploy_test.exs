@@ -31,7 +31,7 @@ defmodule Supavisor.SoftDeployTest do
           Supavisor.Terminator,
           Supavisor.DbHandler
         ] do
-      assert Enum.any?(supervised_procs, fn {_, _, _, modules} = t ->
+      assert Enum.any?(supervised_procs, fn {_, _, _, modules} ->
                modules == [module]
              end)
     end
