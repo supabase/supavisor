@@ -1158,7 +1158,7 @@ defmodule Supavisor.DbHandler do
 
   defp handle_connection_failure(reason, data) do
     if not data.proxy do
-      Supavisor.CircuitBreaker.record_failure(data.tenant, :db_connection)
+      Supavisor.CircuitBreaker.record_failure(data.tenant, :db_connection, :database)
       Supavisor.ConnectBackoff.record_failure(data.id, System.monotonic_time(:millisecond))
     end
 
