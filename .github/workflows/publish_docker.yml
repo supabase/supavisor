@@ -25,10 +25,18 @@ on:
         required: false
         type: string
 
+# A GitHub release fires both the tag push and the release event, so two runs
+# start for one version. Run them one at a time, keyed on the v<version> tag.
+# The settings job then lets the second run skip the build.
+concurrency:
+  group: publish-docker-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   settings:
     runs-on: ubuntu-latest
     outputs:
+      skip: ${{ steps.published.outputs.skip }}
       docker_version: ${{ steps.version.outputs.version }}
       image_tag: supabase/supavisor:${{ steps.version.outputs.version }}
       git_ref: refs/tags/v${{ steps.version.outputs.version }}
@@ -52,6 +60,21 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A tag or release event never replaces an image that is already on
+      # Docker Hub. A manual dispatch always builds, so a deliberate rebuild
+      # stays possible. A failed lookup counts as "not published" and builds.
+      - id: published
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IMAGE: supabase/supavisor:${{ steps.version.outputs.version }}
+        run: |
+          skip=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] && docker buildx imagetools inspect "$IMAGE" > /dev/null 2>&1; then
+            skip=true
+            echo "::notice::$IMAGE is already on Docker Hub; skipping the build."
+            echo "\`$IMAGE\` is already on Docker Hub. This run does not build or push. To rebuild it, dispatch this workflow by hand." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: refs/tags/v${{ steps.version.outputs.version }}
@@ -130,6 +153,8 @@ jobs:
 
   build_image:
     needs: settings
+    # merge_manifest and publish need this job, so they skip with it.
+    if: needs.settings.outputs.skip != 'true'
     strategy:
       matrix:
         include:
