@@ -23,9 +23,7 @@ on:
         required: false
         type: string
 
-# Publishing a GitHub release creates the tag, and that tag push starts this
-# workflow. There is no release trigger: it would start a second run for the
-# same version. The group keeps a manual dispatch from overlapping a tag run.
+# One run at a time for each version, so a manual dispatch does not overlap a tag run.
 concurrency:
   group: publish-docker-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
