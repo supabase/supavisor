@@ -34,6 +34,7 @@ defmodule Supavisor.ClientHandler do
     Manager,
     Monitoring.Telem,
     Protocol.Debug,
+    TCPInfo,
     Tenants,
     TLSHandshake
   }
@@ -893,7 +894,10 @@ defmodule Supavisor.ClientHandler do
 
   ## Internal functions
   defp handle_auth_success(final_secrets, data) do
-    if data.log_connections, do: Logger.info("ClientHandler: Connection authenticated")
+    if data.log_connections do
+      Logger.info("ClientHandler: Connection authenticated", details: authenticated_details(data))
+    end
+
     cache_validated_password(data, final_secrets)
 
     if data.mode != :proxy do
@@ -920,6 +924,23 @@ defmodule Supavisor.ClientHandler do
 
       {:error, exception} ->
         Error.terminate_with_error(data, exception, :handshake)
+    end
+  end
+
+  defp authenticated_details(data) do
+    total_time = System.monotonic_time() - data.connection_start
+    details = %{total_time_us: System.convert_time_unit(total_time, :native, :microsecond)}
+
+    case TCPInfo.get(data.sock) do
+      {:ok, info} ->
+        Map.merge(details, %{
+          rtt_us: info.rtt,
+          min_rtt_us: info.min_rtt,
+          total_retrans: info.total_retrans
+        })
+
+      {:error, _reason} ->
+        details
     end
   end
 
