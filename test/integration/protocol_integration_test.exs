@@ -7,6 +7,13 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
 
   import ExUnit.CaptureLog
 
+  defmodule LogForwarder do
+    def log(%{msg: {:string, msg}, meta: meta}, %{test_pid: pid}),
+      do: send(pid, {:log, IO.chardata_to_string(msg), meta})
+
+    def log(_event, _config), do: :ok
+  end
+
   @tenants ["proxy_tenant_ps_enabled", "proxy_tenant_ps_disabled"]
 
   describe "startup packet edge cases" do
@@ -128,6 +135,41 @@ defmodule Supavisor.Integration.ProtocolIntegrationTest do
         end)
 
       assert log =~ ~r/tls=true .*\[error\] ClientHandler: \(ESTARTUPMESSAGE\)/
+    end
+  end
+
+  describe "connection authenticated log" do
+    setup do
+      Supavisor.Support.SSLHelper.setup_downstream_certs()
+
+      handler_id = :"auth_log_#{System.unique_integer([:positive])}"
+      :ok = :logger.add_handler(handler_id, __MODULE__.LogForwarder, %{test_pid: self()})
+      on_exit(fn -> :logger.remove_handler(handler_id) end)
+    end
+
+    for ssl <- [false, [verify: :verify_none]] do
+      @tag :linux
+      test "has the socket stats and total time in details (ssl: #{inspect(ssl)})" do
+        db_conf = Application.get_env(:supavisor, Supavisor.Repo)
+
+        start_supervised!(
+          {Postgrex,
+           hostname: "127.0.0.1",
+           port: Application.get_env(:supavisor, :proxy_port_transaction),
+           database: db_conf[:database],
+           username: "#{db_conf[:username]}.#{List.first(@tenants)}",
+           password: db_conf[:password],
+           pool_size: 1,
+           ssl: unquote(ssl)}
+        )
+
+        assert_receive {:log, "ClientHandler: Connection authenticated", %{details: details}},
+                       5_000
+
+        assert %{rtt_us: rtt, total_retrans: 0, total_time_us: total_time} = details
+        assert rtt in 1..999_999
+        assert total_time in 1..4_999_999
+      end
     end
   end
 
