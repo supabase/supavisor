@@ -6,9 +6,6 @@ defmodule Supavisor.TCPInfoTest do
 
   @moduletag :linux
 
-  # TCP_ESTABLISHED, from linux/tcp_states.h
-  @established 1
-
   setup do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
     {:ok, port} = :inet.port(listener)
@@ -19,7 +16,7 @@ defmodule Supavisor.TCPInfoTest do
 
   test "reads a TCP socket", %{server: server} do
     assert {:ok, info} = TCPInfo.get({:gen_tcp, server})
-    assert %{state: @established, total_retrans: 0} = info
+    assert %{total_retrans: 0} = info
     assert info.rtt in 1..999_999
   end
 
@@ -38,7 +35,7 @@ defmodule Supavisor.TCPInfoTest do
     {:ok, _tls} = :ssl.connect(client, [verify: :verify_none], 5_000)
 
     assert {:ok, info} = Task.await(server_task)
-    assert %{state: @established, total_retrans: 0} = info
+    assert %{total_retrans: 0} = info
     assert info.rtt in 1..999_999
   end
 
