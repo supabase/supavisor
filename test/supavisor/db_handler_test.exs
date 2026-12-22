@@ -152,6 +152,42 @@ defmodule Supavisor.DbHandlerTest do
     {send, recv}
   end
 
+  defp tls_sockpair do
+    {:ok, cert, key} = Supavisor.Support.SSLHelper.setup_test_ssl_certificates()
+    {:ok, listen} = :ssl.listen(0, mode: :binary, active: false, certfile: cert, keyfile: key)
+    {:ok, {address, port}} = :ssl.sockname(listen)
+    this = self()
+    ref = make_ref()
+
+    spawn(fn ->
+      {:ok, transport} = :ssl.transport_accept(listen)
+      {:ok, recv} = :ssl.handshake(transport)
+      :ok = :ssl.controlling_process(recv, this)
+      send(this, {ref, recv})
+    end)
+
+    {:ok, send} = :ssl.connect(address, port, mode: :binary, active: false, verify: :verify_none)
+    assert_receive {^ref, recv}
+
+    {send, recv}
+  end
+
+  # Like a backend running a statement, the peer neither reads nor closes until
+  # `resume_backend/1`. Left alone, an OTP ssl peer reads even when passive and closes on our FIN.
+  defp stalled_tls_backend do
+    {sock, peer} = tls_sockpair()
+    {tcp, conn} = {elem(peer, 1), elem(peer, 2)}
+    :ok = :sys.suspend(conn)
+    :ok = :inet.setopts(tcp, active: false)
+    {sock, peer}
+  end
+
+  defp resume_backend(peer) do
+    {tcp, conn} = {elem(peer, 1), elem(peer, 2)}
+    :ok = :sys.resume(conn)
+    :ok = :inet.setopts(tcp, active: true)
+  end
+
   # A `:busy` DbHandler data map.
   defp busy_data(overrides \\ %{}) do
     {backend_sock, _recv} = sockpair()
@@ -887,6 +923,23 @@ defmodule Supavisor.DbHandlerTest do
         inspect(%{"S" => "NOTICE", "C" => "00000", "M" => "some notice"})
 
       assert log =~ "DbHandler: Notice during authentication: " <> expected_payload
+    end
+  end
+
+  describe "handle_event/4 linked client handler exit" do
+    test "sends Terminate and stops without waiting for a TLS backend that isn't reading" do
+      {sock, backend} = stalled_tls_backend()
+
+      {elapsed_us, result} =
+        :timer.tc(fn ->
+          Db.handle_event(:info, {:EXIT, self(), :normal}, :busy, %{sock: {:ssl, sock}})
+        end)
+
+      assert result == {:stop, :normal}
+      assert elapsed_us < 1_000_000
+
+      resume_backend(backend)
+      assert {:ok, <<?X, 4::32>>} = :ssl.recv(backend, 0, 1_000)
     end
   end
 
