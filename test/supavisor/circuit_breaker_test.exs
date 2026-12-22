@@ -35,7 +35,11 @@ defmodule Supavisor.CircuitBreakerTest do
 
     test "returns :ok after block period expires" do
       expired = System.system_time(:second) - 1
-      :ets.insert(Supavisor.CircuitBreaker.Blocks, {{"tenant1", :get_secrets}, expired})
+
+      :ets.insert(
+        Supavisor.CircuitBreaker.Blocks,
+        {{"tenant1", :get_secrets}, expired, :supavisor}
+      )
 
       assert :ok = CircuitBreaker.check("tenant1", :get_secrets)
     end
@@ -107,6 +111,46 @@ defmodule Supavisor.CircuitBreakerTest do
     end
   end
 
+  describe "fault of the opening failure" do
+    test "get_secrets carries the fault it was recorded with" do
+      for _ <- 1..5, do: CircuitBreaker.record_failure("t1", :get_secrets, :database)
+
+      assert {:error, %CircuitBreakerError{fault: :database} = error} =
+               CircuitBreaker.check("t1", :get_secrets)
+
+      assert CircuitBreakerError.fault(error) == :database
+    end
+
+    test "db_connection carries :database" do
+      for _ <- 1..100, do: CircuitBreaker.record_failure("t1", :db_connection, :database)
+
+      assert {:error, error} = CircuitBreaker.check("t1", :db_connection)
+      assert CircuitBreakerError.fault(error) == :database
+    end
+
+    test "auth_error stays :user whatever fault was recorded" do
+      for _ <- 1..10, do: CircuitBreaker.record_failure("t1", :auth_error, :database)
+
+      assert {:error, error} = CircuitBreaker.check("t1", :auth_error)
+      assert CircuitBreakerError.fault(error) == :user
+    end
+
+    test "mixed faults use the failure that opened the circuit" do
+      for _ <- 1..4, do: CircuitBreaker.record_failure("t1", :get_secrets, :user)
+      CircuitBreaker.record_failure("t1", :get_secrets, :database)
+
+      assert {:error, error} = CircuitBreaker.check("t1", :get_secrets)
+      assert CircuitBreakerError.fault(error) == :database
+    end
+
+    test "defaults to :supavisor" do
+      for _ <- 1..5, do: CircuitBreaker.record_failure("t1", :get_secrets)
+
+      assert {:error, error} = CircuitBreaker.check("t1", :get_secrets)
+      assert CircuitBreakerError.fault(error) == :supavisor
+    end
+  end
+
   describe "clear/2" do
     test "clears circuit breaker state" do
       for _ <- 1..5 do
@@ -166,7 +210,11 @@ defmodule Supavisor.CircuitBreakerTest do
       sw = SlidingWindow.new(600, stale)
       SlidingWindow.record(sw, stale)
       :ets.insert(Supavisor.CircuitBreaker.Windows, {{"tenant1", :get_secrets}, sw})
-      :ets.insert(Supavisor.CircuitBreaker.Blocks, {{"tenant1", :get_secrets}, now - 100})
+
+      :ets.insert(
+        Supavisor.CircuitBreaker.Blocks,
+        {{"tenant1", :get_secrets}, now - 100, :supavisor}
+      )
 
       deleted = CircuitBreaker.cleanup_stale_entries()
 
@@ -192,7 +240,11 @@ defmodule Supavisor.CircuitBreakerTest do
       sw = SlidingWindow.new(600, now)
       SlidingWindow.record(sw, now)
       :ets.insert(Supavisor.CircuitBreaker.Windows, {{"tenant1", :get_secrets}, sw})
-      :ets.insert(Supavisor.CircuitBreaker.Blocks, {{"tenant1", :get_secrets}, now + 100})
+
+      :ets.insert(
+        Supavisor.CircuitBreaker.Blocks,
+        {{"tenant1", :get_secrets}, now + 100, :supavisor}
+      )
 
       deleted = CircuitBreaker.cleanup_stale_entries()
 

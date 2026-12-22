@@ -3,8 +3,8 @@ defmodule Supavisor.CircuitBreaker do
   Circuit breaker for pool operations.
 
   Uses two ETS tables:
-  - `@blocks_table`: stores `{ets_key, blocked_until}` — the hot path for `check/2`.
-    Tiny tuples, fast to copy.
+  - `@blocks_table`: stores `{ets_key, blocked_until, fault}` — the hot path for `check/2`.
+    Tiny tuples, fast to copy. `fault` is the fault of the failure that opened the circuit.
   - `@windows_table`: stores `{ets_key, sliding_window}` — only touched on `record_failure/2`.
   """
 
@@ -73,20 +73,23 @@ defmodule Supavisor.CircuitBreaker do
 
   @doc """
   Records a failure for a given key and operation.
+
+  `fault` is who caused the failure; if this failure opens the circuit, it is
+  carried on the resulting `CircuitBreakerError` (the most recent fault wins).
   """
-  @spec record_failure(term(), atom()) :: :ok
-  def record_failure(key, operation) when is_atom(operation) do
-    record_failures(key, operation, 1)
+  @spec record_failure(term(), atom(), Supavisor.Error.fault()) :: :ok
+  def record_failure(key, operation, fault \\ :supavisor) when is_atom(operation) do
+    record_failures(key, operation, 1, fault)
   end
 
-  defp record_failures(key, operation, count) do
+  defp record_failures(key, operation, count, fault) do
     threshold = Map.fetch!(@config, operation)
     ets_key = {key, operation}
     now = System.system_time(:second)
 
     # Skip if already blocked — no need to re-trip.
     case :ets.lookup(@blocks_table, ets_key) do
-      [{^ets_key, blocked}] when blocked > now ->
+      [{^ets_key, blocked, _fault}] when blocked > now ->
         :ok
 
       _ ->
@@ -95,10 +98,10 @@ defmodule Supavisor.CircuitBreaker do
 
         if estimated >= threshold.max_failures do
           block_until = now + threshold.block_seconds
-          :ets.insert(@blocks_table, {ets_key, block_until})
+          :ets.insert(@blocks_table, {ets_key, block_until, fault})
 
           Logger.warning(
-            "Circuit breaker opened for key=#{inspect(key)} operation=#{operation} until=#{block_until}"
+            "Circuit breaker opened for key=#{inspect(key)} operation=#{operation} until=#{block_until} fault=#{fault}"
           )
 
           threshold.propagate? && open_global(key, operation, block_until)
@@ -120,11 +123,12 @@ defmodule Supavisor.CircuitBreaker do
       [] ->
         :ok
 
-      [{^ets_key, blocked}] ->
+      [{^ets_key, blocked, fault}] ->
         if blocked > System.system_time(:second) do
-          {:error, %CircuitBreakerError{operation: operation, blocked_until: blocked}}
+          {:error,
+           %CircuitBreakerError{operation: operation, blocked_until: blocked, fault: fault}}
         else
-          :ets.delete_object(@blocks_table, {ets_key, blocked})
+          :ets.delete_object(@blocks_table, {ets_key, blocked, fault})
           :ok
         end
     end
@@ -148,8 +152,8 @@ defmodule Supavisor.CircuitBreaker do
   def opened(key, operation) when is_atom(operation) do
     now = System.system_time(:second)
 
-    :ets.match_object(@blocks_table, {{key, operation}, :_})
-    |> Enum.reduce([], fn {{k, _op}, blocked}, acc ->
+    :ets.match_object(@blocks_table, {{key, operation}, :_, :_})
+    |> Enum.reduce([], fn {{k, _op}, blocked, _fault}, acc ->
       if blocked > now do
         [{k, blocked} | acc]
       else
@@ -203,11 +207,12 @@ defmodule Supavisor.CircuitBreaker do
   @doc """
   Opens the circuit arbitrary for a given key and operation on the current node.
   """
-  @spec open_local(term(), atom(), integer(), list(integer()) | nil) :: :ok
-  def open_local(key, operation, blocked_until, _recent_failures \\ nil)
+  @spec open_local(term(), atom(), integer(), list(integer()) | nil, Supavisor.Error.fault()) ::
+          :ok
+  def open_local(key, operation, blocked_until, _recent_failures \\ nil, fault \\ :supavisor)
       when is_atom(operation) and is_integer(blocked_until) do
     ets_key = {key, operation}
-    :ets.insert(@blocks_table, {ets_key, blocked_until})
+    :ets.insert(@blocks_table, {ets_key, blocked_until, fault})
 
     Logger.warning(
       "Circuit breaker opened for key=#{inspect(key)} operation=#{operation} until=#{blocked_until}"
@@ -247,7 +252,7 @@ defmodule Supavisor.CircuitBreaker do
 
     {status, blocked_until} =
       case :ets.lookup(@blocks_table, ets_key) do
-        [{^ets_key, blocked}] when blocked > now -> {:open, blocked}
+        [{^ets_key, blocked, _fault}] when blocked > now -> {:open, blocked}
         _ -> {:closed, nil}
       end
 
@@ -306,7 +311,8 @@ defmodule Supavisor.CircuitBreaker do
       Enum.reduce(entries, 0, fn {{key, operation} = ets_key, sw}, acc ->
         pre_delete_window = SlidingWindow.window_index(sw)
 
-        blocked = :ets.lookup_element(@blocks_table, ets_key, 2, 0)
+        obj = List.first(:ets.lookup(@blocks_table, ets_key))
+        blocked = if obj, do: elem(obj, 1), else: 0
 
         not_blocked = blocked == 0 or blocked < now
 
@@ -320,7 +326,7 @@ defmodule Supavisor.CircuitBreaker do
 
           # Only delete the exact block tuple we observed, not a fresh one that
           # a concurrent record_failure may have inserted after our lookup.
-          if blocked > 0, do: :ets.delete_object(@blocks_table, {ets_key, blocked})
+          if blocked > 0, do: :ets.delete_object(@blocks_table, obj)
 
           # If window_index was rotated since our staleness check, a concurrent
           # record_failure was in-flight. Replay the estimated count so those
@@ -334,7 +340,7 @@ defmodule Supavisor.CircuitBreaker do
             estimated = SlidingWindow.estimated_count(sw, now)
 
             if estimated > 0 do
-              record_failures(key, operation, estimated)
+              record_failures(key, operation, estimated, :supavisor)
             end
           end
 

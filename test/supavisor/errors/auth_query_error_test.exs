@@ -35,7 +35,7 @@ defmodule Supavisor.Errors.AuthQueryErrorTest do
     assert AuthQueryError.fault(%AuthQueryError{reason: :connection_failed}) == :database
   end
 
-  test "secret checker timeout is supavisor fault" do
-    assert AuthQueryError.fault(%AuthQueryError{reason: :timeout}) == :supavisor
+  test "secret checker timeout is database fault" do
+    assert AuthQueryError.fault(%AuthQueryError{reason: :timeout}) == :database
   end
 end

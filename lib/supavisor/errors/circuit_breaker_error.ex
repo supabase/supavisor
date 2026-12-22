@@ -3,11 +3,12 @@ defmodule Supavisor.Errors.CircuitBreakerError do
   This error is returned when the circuit breaker is open for a particular operation
   """
 
-  use Supavisor.Error, [:operation, :blocked_until, code: "ECIRCUITBREAKER"]
+  use Supavisor.Error, [:operation, :blocked_until, :fault, code: "ECIRCUITBREAKER"]
 
   @type t() :: %__MODULE__{
           operation: atom(),
           blocked_until: term(),
+          fault: Supavisor.Error.fault() | nil,
           code: binary()
         }
 
@@ -26,8 +27,10 @@ defmodule Supavisor.Errors.CircuitBreakerError do
   @impl Supavisor.Error
   def response_delay(_), do: Supavisor.Error.long_response_delay()
 
-  # Only the auth_error breaker is tripped by the client's own failures
+  # auth_error is tripped by the client's own failures; the others report the
+  # fault of the failure that opened the circuit.
   @impl Supavisor.Error
   def fault(%{operation: :auth_error}), do: :user
+  def fault(%{fault: fault}) when not is_nil(fault), do: fault
   def fault(_), do: :supavisor
 end
