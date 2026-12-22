@@ -1,6 +1,9 @@
 defmodule Supavisor.ClientHandler.StatsTest do
   use Supavisor.E2ECase, async: false
 
+  import ExUnit.CaptureLog
+
+  alias Supavisor.Logger.LogflareFormatter
   alias Supavisor.TelemetryHelper
 
   @moduletag telemetry: true
@@ -302,5 +305,24 @@ defmodule Supavisor.ClientHandler.StatsTest do
                       {:client_handler_state, %{duration: _},
                        %{from_state: :connecting, to_state: :idle, tenant: ^external_id}}, _}
     end
+  end
+
+  @tag :linux
+  test "logs connection stats once the client is authenticated", ctx do
+    log =
+      capture_log([formatter: {LogflareFormatter, %{}}], fn ->
+        conn = setup_connection(:transaction, ctx)
+        assert {:ok, _} = SingleConnection.query(conn, "SELECT 1")
+      end)
+
+    assert %{"metadata" => %{"details" => details}} =
+             log
+             |> String.split("\n", trim: true)
+             |> Enum.map(&JSON.decode!/1)
+             |> Enum.find(&(&1["event_message"] == "ClientHandler: Connection authenticated"))
+
+    assert %{"rtt_us" => rtt, "total_retrans" => 0, "total_time_us" => total_time} = details
+    assert rtt > 0
+    assert total_time > 0
   end
 end
