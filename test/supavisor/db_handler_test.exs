@@ -14,7 +14,10 @@ defmodule Supavisor.DbHandlerTest do
   alias Supavisor.Protocol.Server
 
   require BackendConnection
+  require Record
   require Supavisor
+
+  Record.defrecordp(:sslsocket, Record.extract(:sslsocket, from_lib: "ssl/src/ssl_api.hrl"))
 
   @statement_name "server_stmt"
   @parse_pkt <<?P, 27::32, @statement_name::binary, 0, "select 1", 0, 0, 0>>
@@ -1622,6 +1625,53 @@ defmodule Supavisor.DbHandlerTest do
 
       assert_received {^event, ^ref, %{count: ^evicted_count}, %{tenant: ^tenant}}
     end
+  end
+
+  describe "handle_event/4 ClientHandler exit" do
+    # poolboy may already have handed us to another client, whose checkout waits until we stop.
+    test "stops without waiting for a TLS backend to close its side" do
+      data = busy_data(%{sock: {:ssl, unresponsive_tls_backend()}})
+      event = {:EXIT, data.caller, :normal}
+
+      {time, result} =
+        :timer.tc(fn -> Db.handle_event(:info, event, :busy, data) end, :millisecond)
+
+      assert result == {:stop, :normal}
+      assert time < 1_000
+    end
+  end
+
+  # Connects to a TLS server that no longer reads after the handshake, like a backend that's
+  # still running a statement.
+  defp unresponsive_tls_backend do
+    certs_dir = Path.expand("../../priv/test/certs", __DIR__)
+
+    {:ok, listen} =
+      :ssl.listen(0,
+        active: false,
+        exit_on_close: false,
+        certfile: Path.join(certs_dir, "server_rsa.crt"),
+        keyfile: Path.join(certs_dir, "server_rsa.key")
+      )
+
+    {:ok, {_address, port}} = :ssl.sockname(listen)
+    this = self()
+
+    start_supervised!(
+      {Task,
+       fn ->
+         {:ok, sock} = :ssl.transport_accept(listen)
+         {:ok, sock} = :ssl.handshake(sock)
+         :ok = :sys.suspend(sslsocket(sock, :connection_handler))
+         send(this, :backend_suspended)
+         Process.sleep(:infinity)
+       end}
+    )
+
+    {:ok, sock} = :ssl.connect(~c"localhost", port, active: false, verify: :verify_none)
+    assert_receive :backend_suspended, 1_000
+
+    sock
   end
 
   defp expecting(data, write_seq, tags) do

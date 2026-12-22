@@ -764,7 +764,9 @@ defmodule Supavisor.DbHandler do
     end
 
     HandlerHelpers.sock_send(data.sock, Server.terminate_message())
-    HandlerHelpers.sock_close(data.sock)
+    # The socket closes once we exit. Closing it here would hold up a postponed checkout:
+    # `:ssl.close/1` waits up to 5s for the backend to close its side, which it doesn't do
+    # while it's running a statement.
     {:stop, :normal}
   end
 
