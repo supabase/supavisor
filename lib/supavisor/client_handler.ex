@@ -932,8 +932,15 @@ defmodule Supavisor.ClientHandler do
     details = %{total_time_us: System.convert_time_unit(total_time, :native, :microsecond)}
 
     case TCPInfo.get(data.sock) do
-      {:ok, info} -> Map.merge(details, %{rtt_us: info.rtt, total_retrans: info.total_retrans})
-      {:error, _reason} -> details
+      {:ok, info} ->
+        Map.merge(details, %{
+          rtt_us: info.rtt,
+          min_rtt_us: info.min_rtt,
+          total_retrans: info.total_retrans
+        })
+
+      {:error, _reason} ->
+        details
     end
   end
 

@@ -18,6 +18,7 @@ defmodule Supavisor.TCPInfoTest do
     assert {:ok, info} = TCPInfo.get({:gen_tcp, server})
     assert %{total_retrans: 0} = info
     assert info.rtt in 1..999_999
+    assert info.min_rtt in 1..999_999
   end
 
   test "reads a TLS socket", %{client: client, server: server} do
@@ -37,6 +38,7 @@ defmodule Supavisor.TCPInfoTest do
     assert {:ok, info} = Task.await(server_task)
     assert %{total_retrans: 0} = info
     assert info.rtt in 1..999_999
+    assert info.min_rtt in 1..999_999
   end
 
   test "returns an error for a closed socket", %{server: server} do

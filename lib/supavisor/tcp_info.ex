@@ -10,13 +10,22 @@ defmodule Supavisor.TCPInfo do
   @tcp_info 11
 
   # Bytes to read: up to the end of the last field in parse/1
-  @size 104
+  @size 152
+
+  # What the kernel reports as min_rtt before it has any RTT sample
+  @no_min_rtt 0xFFFFFFFF
 
   @typedoc """
     * `:rtt` - smoothed RTT estimate, in microseconds
+    * `:min_rtt` - lowest recent RTT sample, in microseconds, or `nil` without samples. Unlike
+      `:rtt`, a delayed ACK doesn't raise it
     * `:total_retrans` - segments retransmitted since the connection started
   """
-  @type t :: %{rtt: non_neg_integer(), total_retrans: non_neg_integer()}
+  @type t :: %{
+          rtt: non_neg_integer(),
+          min_rtt: non_neg_integer() | nil,
+          total_retrans: non_neg_integer()
+        }
 
   @doc """
   Reads the statistics of an open socket.
@@ -44,8 +53,13 @@ defmodule Supavisor.TCPInfo do
          _::binary-size(68),
          rtt::native-32,
          _::binary-size(28),
-         total_retrans::native-32
+         total_retrans::native-32,
+         _::binary-size(44),
+         min_rtt::native-32
        >>) do
-    %{rtt: rtt, total_retrans: total_retrans}
+    %{rtt: rtt, min_rtt: parse_min_rtt(min_rtt), total_retrans: total_retrans}
   end
+
+  defp parse_min_rtt(@no_min_rtt), do: nil
+  defp parse_min_rtt(min_rtt), do: min_rtt
 end

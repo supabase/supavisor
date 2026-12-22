@@ -321,8 +321,15 @@ defmodule Supavisor.ClientHandler.StatsTest do
              |> Enum.map(&JSON.decode!/1)
              |> Enum.find(&(&1["event_message"] == "ClientHandler: Connection authenticated"))
 
-    assert %{"rtt_us" => rtt, "total_retrans" => 0, "total_time_us" => total_time} = details
-    assert rtt > 0
+    assert %{
+             "rtt_us" => rtt,
+             "min_rtt_us" => min_rtt,
+             "total_retrans" => 0,
+             "total_time_us" => total_time
+           } = details
+
+    assert rtt in 1..999_999
+    assert min_rtt in 1..999_999
     assert total_time > 0
   end
 end
