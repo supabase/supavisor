@@ -20,6 +20,7 @@ defmodule Supavisor.DbHandlerTest do
   @parse_pkt <<?P, 27::32, @statement_name::binary, 0, "select 1", 0, 0, 0>>
   @bind_pkt <<?B, 23::32, 0, @statement_name::binary, 0, 0, 0, 0, 0, 0, 0>>
   @sync_pkt <<?S, 4::32>>
+  @begin_response <<?C, 10::32, "BEGIN", 0>> <> <<?Z, 5::32, ?T>>
 
   # import Mock
   setup do
@@ -165,6 +166,7 @@ defmodule Supavisor.DbHandlerTest do
       id: make_id(),
       stats: %{},
       write_seq: 0,
+      idle_in_transaction_timeout: 0,
       backend: BackendConnection.new(BackendStorage.LRU)
     }
 
@@ -1376,7 +1378,7 @@ defmodule Supavisor.DbHandlerTest do
 
       assert BackendStorage.LRU.member?(statements(new_data), @statement_name)
 
-      assert {:keep_state, _data} =
+      assert {:keep_state, _data, []} =
                Db.handle_event(:info, {:tcp, :sock, <<?1, 4::32>>}, :busy, new_data)
 
       assert {:error, :timeout} = :gen_tcp.recv(client_recv, 0, 50)
@@ -1462,7 +1464,7 @@ defmodule Supavisor.DbHandlerTest do
     test "reports the synced write and waits for the release" do
       data = busy_data() |> expecting(1, [?Q])
 
-      assert {:keep_state, data} =
+      assert {:keep_state, data, []} =
                Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
 
       assert_received {:"$gen_cast", {:backend_synced, 1}}
@@ -1528,13 +1530,14 @@ defmodule Supavisor.DbHandlerTest do
       data = busy_data() |> expecting(1, [?P, ?B, ?E])
       responses = <<?1, 4::32>> <> <<?2, 4::32>> <> <<?C, 13::32, "SELECT 1", 0>>
 
-      assert {:keep_state, data} = Db.handle_event(:info, {:tcp, :sock, responses}, :busy, data)
+      assert {:keep_state, data, []} =
+               Db.handle_event(:info, {:tcp, :sock, responses}, :busy, data)
 
       refute_received {:"$gen_cast", {:backend_synced, _write_seq}}
 
       data = expecting(data, 2, [?S])
 
-      assert {:keep_state, _data} =
+      assert {:keep_state, _data, []} =
                Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
 
       assert_received {:"$gen_cast", {:backend_synced, 2}}
@@ -1543,13 +1546,13 @@ defmodule Supavisor.DbHandlerTest do
     test "a later chunk without a ReadyForQuery doesn't report again" do
       data = busy_data(%{mode: :session})
 
-      assert {:keep_state, data} =
+      assert {:keep_state, data, []} =
                Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
 
       assert_received {:"$gen_cast", {:backend_synced, 0}}
 
       notice = <<?N, 5::32, 0>>
-      assert {:keep_state, _data} = Db.handle_event(:info, {:tcp, :sock, notice}, :busy, data)
+      assert {:keep_state, _data, []} = Db.handle_event(:info, {:tcp, :sock, notice}, :busy, data)
 
       refute_received {:"$gen_cast", {:backend_synced, _write_seq}}
     end
@@ -1624,8 +1627,88 @@ defmodule Supavisor.DbHandlerTest do
     end
   end
 
+  describe "handle_event/4 idle in transaction timeout" do
+    test "starts the timeout once the backend waits on the client in a transaction" do
+      data = busy_data(%{idle_in_transaction_timeout: 1000}) |> expecting(1, [?Q])
+
+      assert {:keep_state, _data, [{:state_timeout, 1000, :idle_in_transaction}]} =
+               Db.handle_event(:info, {:tcp, :sock, @begin_response}, :busy, data)
+    end
+
+    test "doesn't start the timeout when it's disabled" do
+      data = busy_data(%{idle_in_transaction_timeout: 0}) |> expecting(1, [?Q])
+
+      assert {:keep_state, _data, []} =
+               Db.handle_event(:info, {:tcp, :sock, @begin_response}, :busy, data)
+    end
+
+    test "doesn't start the timeout outside a transaction" do
+      data = busy_data(%{idle_in_transaction_timeout: 1000}) |> expecting(1, [?Q])
+
+      assert {:keep_state, _data, []} =
+               Db.handle_event(:info, {:tcp, :sock, Server.ready_for_query()}, :busy, data)
+    end
+
+    test "backend messages while waiting on the client don't restart the timeout" do
+      data = busy_data(%{idle_in_transaction_timeout: 1000}) |> in_transaction()
+      notice = <<?N, 5::32, 0>>
+
+      assert {:keep_state, _data, []} = Db.handle_event(:info, {:tcp, :sock, notice}, :busy, data)
+    end
+
+    test "a client write cancels the timeout" do
+      data = busy_data(%{idle_in_transaction_timeout: 1000}) |> in_transaction()
+
+      assert {:keep_state, _data, [{:state_timeout, :cancel}]} =
+               Db.handle_event(:cast, {:expect_messages, 2, [?Q]}, :busy, data)
+    end
+
+    test "a write that completes no message leaves the timeout running" do
+      data = busy_data(%{idle_in_transaction_timeout: 1000}) |> in_transaction()
+
+      assert {:keep_state, _data, []} =
+               Db.handle_event(:cast, {:expect_messages, 2, []}, :busy, data)
+    end
+
+    test "on timeout sends the client a FATAL 25P03 and closes the server connection" do
+      {client_send, client_recv} = sockpair()
+      {backend_send, backend_recv} = sockpair()
+
+      data =
+        busy_data(%{
+          idle_in_transaction_timeout: 1000,
+          client_sock: {:gen_tcp, client_send},
+          sock: {:gen_tcp, backend_send}
+        })
+        |> in_transaction()
+
+      assert {:ok, @begin_response} =
+               :gen_tcp.recv(client_recv, byte_size(@begin_response), 1000)
+
+      assert {:stop, :normal} =
+               Db.handle_event(:state_timeout, :idle_in_transaction, :busy, data)
+
+      assert {:ok, error} = :gen_tcp.recv(client_recv, 0, 1000)
+      assert <<?E, _len::32, fields::binary>> = error
+      assert fields =~ "SFATAL"
+      assert fields =~ "C25P03"
+      assert fields =~ "idle-in-transaction timeout"
+
+      assert {:ok, <<?X, 4::32>>} = :gen_tcp.recv(backend_recv, 0, 1000)
+    end
+  end
+
+  defp in_transaction(data) do
+    data = expecting(data, 1, [?Q])
+
+    {:keep_state, data, _actions} =
+      Db.handle_event(:info, {:tcp, :sock, @begin_response}, :busy, data)
+
+    data
+  end
+
   defp expecting(data, write_seq, tags) do
-    {:keep_state, data} =
+    {:keep_state, data, _actions} =
       Db.handle_event(:cast, {:expect_messages, write_seq, tags}, :busy, data)
 
     data
