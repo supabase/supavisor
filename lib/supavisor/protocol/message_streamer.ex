@@ -187,6 +187,9 @@ defmodule Supavisor.Protocol.MessageStreamer do
                in_flight_pkt: {tag, len + 1 - byte_size(bin)},
                handle_streamed?: handled?
              )}
+
+          {:error, _reason} = error ->
+            error
         end
 
       # Incomplete message

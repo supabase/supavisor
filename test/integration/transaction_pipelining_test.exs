@@ -899,13 +899,16 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
   end
 
   @tag named_prepared_statements: true
-  test "rejects malformed messages", %{tenant: tenant} do
+  test "rejects malformed and oversized messages", %{tenant: tenant} do
     for {bin, code} <- [
           {<<?P, 0::32>>, "08P01"},
           {<<?S, 3::32>>, "08P01"},
           {msg(?C, <<?S, "stmt", 0, "junk">>), "08P01"},
           {msg(?D, <<?S, "stmt", 0, "junk">>), "08P01"},
-          {msg(?B, <<0, "stmt">>), "08P01"}
+          {msg(?B, <<0, "stmt">>), "08P01"},
+          {<<?P, 1_000_000_000::32>>, "54000"},
+          {<<?C, 1_000_000_000::32>>, "54000"},
+          {<<?D, 1_000_000_000::32>>, "54000"}
         ] do
       sock = connect(tenant)
       :ok = :gen_tcp.send(sock, bin)

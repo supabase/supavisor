@@ -744,8 +744,8 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
             {message(?B, <<0, name.(1025)::binary, 0::48>>), nil},
             {message(?B, <<name.(1025)::binary, 0, 0::48>>), nil},
             {parse.(1025), nil},
-            {message(?C, <<?S, name.(1025)::binary>>), nil},
-            {message(?D, <<?P, name.(1025)::binary>>), nil}
+            {message(?C, <<?S, name.(1025)::binary>>), 5},
+            {message(?D, <<?P, name.(1025)::binary>>), 5}
           ] do
         known_at = known_at || byte_size(bin)
 
@@ -803,6 +803,28 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       for bin <- [@named_parse, simple_query("SELECT 1")] do
         assert {[], [^bin], _} = split_send(stream_state, bin, 8)
       end
+    end
+
+    test "rejects a Parse over 50MB before buffering it", %{stream_state: stream_state} do
+      too_large = <<?P, 50_000_001::32>>
+      largest = <<?P, 50_000_000::32>>
+
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      leak_checking = stream_state |> all_off() |> with_leak_action(:log)
+
+      for stream_state <- [translating, leak_checking] do
+        assert {:error, %Supavisor.Errors.MessageTooLargeError{limit: 50_000_000}} =
+                 error = MessageStreamer.handle_packets(stream_state, too_large)
+
+        assert_valid_error(error)
+        assert {:ok, _, []} = MessageStreamer.handle_packets(stream_state, largest)
+      end
+
+      # Not buffered, so there's nothing to limit.
+      assert {:ok, _, [^too_large]} =
+               MessageStreamer.handle_packets(all_off(stream_state), too_large)
     end
 
     # Otherwise the translated message would declare a length that doesn't match its content.

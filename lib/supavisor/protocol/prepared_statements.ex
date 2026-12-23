@@ -51,6 +51,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
   # 63 bytes.
   @name_limit 1024
 
+  # A Close or Describe is its length, a type byte and a null-terminated name.
+  @max_close_or_describe_len 4 + 1 + @name_limit + 1
+
   @doc """
   Initializes a new prepared statement storage.
   """
@@ -200,6 +203,16 @@ defmodule Supavisor.Protocol.PreparedStatements do
         end
     end
   end
+
+  @doc """
+  Checks the length of a Close (C) or Describe (D) message, which only carries a name.
+  """
+  @spec check_close_or_describe_len(non_neg_integer()) ::
+          :ok | {:error, Supavisor.Errors.MessageTooLargeError.t()}
+  def check_close_or_describe_len(len) when len > @max_close_or_describe_len,
+    do: name_too_long()
+
+  def check_close_or_describe_len(_len), do: :ok
 
   @doc """
   Handles a Close (C) message for prepared statements.

@@ -22,10 +22,11 @@ defmodule Supavisor.Protocol.MessageHandler do
   @doc """
   Called when a message of an interested type arrives incomplete. `:buffer` holds it until
   complete and then passes it to `handle_message/4`. `:stream` forwards it as it arrives, and
-  calls `handle_streamed/2` instead once its last byte has been forwarded.
+  calls `handle_streamed/2` instead once its last byte has been forwarded. An error rejects it
+  before it is held.
   """
   @callback handle_partial(handler_state :: any(), tag :: byte(), len :: non_neg_integer()) ::
-              :buffer | :stream
+              :buffer | :stream | {:error, Exception.t()}
 
   @doc """
   Called once the last byte of a message `handle_partial/3` chose to stream has been forwarded.

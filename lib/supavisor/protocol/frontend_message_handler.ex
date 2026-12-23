@@ -18,14 +18,20 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   feature reads its payload: prepared statements for P, B, C and D, and the checks above
   for P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded
   in the write that completes it, as a held message would be.
+
+  A Parse that would be held is rejected as soon as its length is known if it's over
+  `@max_buffered_parse_size`, and so is a Close or Describe with a name that's too long.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
 
+  alias Supavisor.Errors.MessageTooLargeError
   alias Supavisor.Protocol.BackendConnection
   alias Supavisor.Protocol.ParseMessageHandler
   alias Supavisor.Protocol.PreparedStatements
   alias Supavisor.Protocol.SimpleQueryHandler
+
+  @max_buffered_parse_size 50_000_000
 
   @impl true
   def handled_message_types, do: [?P, ?B, ?C, ?D, ?E, ?Q, ?S, ?F, ?c, ?f]
@@ -55,19 +61,32 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   # A message whose payload no enabled feature reads is forwarded as it arrives, so a large
   # one isn't held in memory whole.
   @impl true
-  def handle_partial(state, tag, _len) do
-    leak_check? = state.leak_action != :ignore
+  def handle_partial(%{translate?: true}, ?B, _len), do: :buffer
 
-    reads_payload? =
-      case tag do
-        ?P -> state.translate? or leak_check?
-        ?Q -> leak_check? or state.check_simple_query_prepare?
-        tag when tag in [?B, ?C, ?D] -> state.translate?
-        _ -> false
-      end
-
-    if reads_payload?, do: :buffer, else: :stream
+  def handle_partial(%{translate?: true}, tag, len) when tag in [?C, ?D] do
+    with :ok <- PreparedStatements.check_close_or_describe_len(len), do: :buffer
   end
+
+  def handle_partial(state, ?P, len) do
+    cond do
+      not state.translate? and state.leak_action == :ignore ->
+        :stream
+
+      len > @max_buffered_parse_size ->
+        {:error, %MessageTooLargeError{what: "Parse message", limit: @max_buffered_parse_size}}
+
+      true ->
+        :buffer
+    end
+  end
+
+  def handle_partial(state, ?Q, _len) do
+    if state.leak_action != :ignore or state.check_simple_query_prepare?,
+      do: :buffer,
+      else: :stream
+  end
+
+  def handle_partial(_state, _tag, _len), do: :stream
 
   # Recorded in the write that completes the message.
   @impl true
