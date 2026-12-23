@@ -735,6 +735,46 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       assert [{:bind_pkt, _name, _bind, _parse}] = second
     end
 
+    # Sizes don't include the null terminator.
+    test "rejects a name over 1024 bytes", %{stream_state: stream_state} do
+      name = fn size -> <<String.duplicate("n", size)::binary, 0>> end
+      parse = fn size -> message(?P, name.(size) <> <<"select 1", 0, 0::16>>) end
+
+      for {bin, known_at} <- [
+            {message(?B, <<0, name.(1025)::binary, 0::48>>), nil},
+            {message(?B, <<name.(1025)::binary, 0, 0::48>>), nil},
+            {parse.(1025), nil},
+            {message(?C, <<?S, name.(1025)::binary>>), nil},
+            {message(?D, <<?P, name.(1025)::binary>>), nil}
+          ] do
+        known_at = known_at || byte_size(bin)
+
+        for at <- [known_at, byte_size(bin)] do
+          assert {:error, %Supavisor.Errors.MessageTooLargeError{limit: 1024}} =
+                   error = MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, at))
+
+          assert_valid_error(error)
+        end
+
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, known_at - 1))
+      end
+
+      longest = [
+        parse.(1024),
+        message(?B, <<name.(1024)::binary, name.(1024)::binary, 0::48>>),
+        message(?D, <<?S, name.(1024)::binary>>),
+        message(?C, <<?S, name.(1024)::binary>>)
+      ]
+
+      assert {:ok, _, pkts} =
+               MessageStreamer.handle_packets(stream_state, IO.iodata_to_binary(longest))
+
+      assert length(pkts) == length(longest)
+    end
+
+    defp message(tag, payload), do: <<tag, byte_size(payload) + 4::32, payload::binary>>
+
     test "buffers a Parse, Describe and Close when only prepared statements are on", %{
       stream_state: stream_state
     } do
@@ -762,6 +802,24 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
 
       for bin <- [@named_parse, simple_query("SELECT 1")] do
         assert {[], [^bin], _} = split_send(stream_state, bin, 8)
+      end
+    end
+
+    # Otherwise the translated message would declare a length that doesn't match its content.
+    test "rejects malformed prepared statement messages", %{stream_state: stream_state} do
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
+
+      for {tag, payloads} <- [
+            {?P, ["", "s1"]},
+            {?B, ["", "s1", <<0, "s1">>]},
+            {?C, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]},
+            {?D, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]}
+          ],
+          payload <- payloads do
+        assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ^tag}} =
+                 error = MessageStreamer.handle_packets(stream_state, message(tag, payload))
+
+        assert_valid_error(error)
       end
     end
 

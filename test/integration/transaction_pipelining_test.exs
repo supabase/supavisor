@@ -898,6 +898,27 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
     assert_released(tenant)
   end
 
+  @tag named_prepared_statements: true
+  test "rejects malformed messages", %{tenant: tenant} do
+    for {bin, code} <- [
+          {<<?P, 0::32>>, "08P01"},
+          {<<?S, 3::32>>, "08P01"},
+          {msg(?C, <<?S, "stmt", 0, "junk">>), "08P01"},
+          {msg(?D, <<?S, "stmt", 0, "junk">>), "08P01"},
+          {msg(?B, <<0, "stmt">>), "08P01"}
+        ] do
+      sock = connect(tenant)
+      :ok = :gen_tcp.send(sock, bin)
+      assert error_codes(recv_until(sock, &(error_codes(&1) != []))) == [code]
+      assert {:error, :closed} = :gen_tcp.recv(sock, 0, 1000)
+    end
+
+    assert_released(tenant)
+    sock = connect(tenant)
+    :ok = :gen_tcp.send(sock, query("SELECT 1"))
+    assert rows(recv_rfqs(sock, 1)) == [["1"]]
+  end
+
   defp connect(tenant) do
     db_conf = Application.get_env(:supavisor, Supavisor.Repo)
     port = Application.get_env(:supavisor, :proxy_port_transaction)

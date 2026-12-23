@@ -1,6 +1,8 @@
 defmodule Supavisor.Protocol.MessageStreamerTest do
   use ExUnit.Case, async: true
 
+  import Supavisor.Asserts
+
   alias Supavisor.Protocol.MessageStreamer
 
   require MessageStreamer
@@ -44,6 +46,21 @@ defmodule Supavisor.Protocol.MessageStreamerTest do
       assert result == [{:test_pkt, ?A, 8, "test"}]
       assert MessageStreamer.stream_state(new_stream_state, :pending_bin) == <<>>
       assert MessageStreamer.stream_state(new_stream_state, :in_flight_pkt) == nil
+    end
+
+    test "rejects a length shorter than itself, for any message type", %{stream_state: s} do
+      for tag <- [?A, ?C], len <- 0..3 do
+        assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ^tag}} =
+                 error = MessageStreamer.handle_packets(s, <<tag, len::32, "test">>)
+
+        assert_valid_error(error)
+      end
+
+      # Split within the length, and after another message.
+      {:ok, s, [_]} = MessageStreamer.handle_packets(s, <<?C, 4::32, ?A, 0, 0>>)
+
+      assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ?A}} =
+               MessageStreamer.handle_packets(s, <<0, 3>>)
     end
 
     test "passes through unhandled message types unchanged", %{stream_state: stream_state} do

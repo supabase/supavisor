@@ -26,6 +26,8 @@ defmodule Supavisor.Protocol.PreparedStatements do
     Exceeding this limit returns an error to the client.
   - **Client memory usage limit**: Maximum memory allocated for storing prepared statements per
     client connection. Exceeding this limit returns an error to the client.
+  - **Name limit**: Maximum length of each portal and statement name. Exceeding this limit returns
+    an error to the client.
   - **Backend statement count limit**: Maximum number of prepared statements per backend connection.
     When exceeded, existing prepared statements are automatically closed to make room for new ones.
   """
@@ -44,6 +46,10 @@ defmodule Supavisor.Protocol.PreparedStatements do
           | pkt()
 
   @backend_limit 200
+
+  # In bytes, for each name, without its null terminator. Postgres itself only looks at the first
+  # 63 bytes.
+  @name_limit 1024
 
   @doc """
   Initializes a new prepared statement storage.
@@ -84,7 +90,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
   Handles a Parse (P) message for prepared statements.
   """
   @spec handle_parse_message(Storage.t(), non_neg_integer(), binary()) ::
-          {:ok, Storage.t(), pkt() | handled_pkt()} | {:error, atom()} | {:error, atom(), term()}
+          {:ok, Storage.t(), pkt() | handled_pkt()}
+          | {:error, atom() | Exception.t()}
+          | {:error, atom(), term()}
   def handle_parse_message(client_statements, len, payload) do
     case extract_null_terminated_string(payload) do
       # Unnamed prepared statements are passed through unchanged
@@ -106,6 +114,61 @@ defmodule Supavisor.Protocol.PreparedStatements do
           {:ok, new_client_statements, {:parse_pkt, server_side_name, new_bin}}
         end
     end
+  end
+
+  @doc """
+  Checks the parts of a whole message that its translation relies on.
+
+  The translated message is rebuilt from them, so one that isn't as expected would be sent with
+  a length that doesn't match its content, and the backend would lose track of where the next
+  message starts.
+  """
+  @spec validate_message(byte(), binary()) ::
+          :ok
+          | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.MessageTooLargeError.t()}
+  def validate_message(tag, payload) do
+    case check_message(tag, payload) do
+      :ok -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, %Supavisor.Errors.MalformedMessageError{tag: tag}}
+    end
+  end
+
+  defp check_message(?P, payload) do
+    with {:ok, _after_name} <- skip_name(payload), do: :ok
+  end
+
+  defp check_message(?B, payload) do
+    with {:ok, after_portal} <- skip_name(payload),
+         {:ok, _after_statement} <- skip_name(after_portal),
+         do: :ok
+  end
+
+  # Nothing can follow the name.
+  defp check_message(tag, <<type, name::binary>>) when tag in [?C, ?D] and type in [?S, ?P] do
+    with {:ok, <<>>} <- skip_name(name), do: :ok
+  end
+
+  defp check_message(_tag, _payload), do: :malformed
+
+  defp skip_name(binary) do
+    # Only looks for the terminator where it can still be.
+    scope = {0, min(byte_size(binary), @name_limit + 1)}
+
+    case :binary.match(binary, <<0>>, scope: scope) do
+      {pos, 1} -> {:ok, binary_part(binary, pos + 1, byte_size(binary) - pos - 1)}
+      :nomatch when byte_size(binary) <= @name_limit -> :incomplete
+      :nomatch -> name_too_long()
+    end
+  end
+
+  defp name_too_long do
+    {:error,
+     %Supavisor.Errors.MessageTooLargeError{
+       what: "portal or prepared statement name",
+       limit: @name_limit
+     }}
   end
 
   @doc """

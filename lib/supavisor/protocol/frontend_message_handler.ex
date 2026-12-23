@@ -74,7 +74,15 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   def handle_streamed(state, tag), do: record(state, tag)
 
   @impl true
-  def handle_message(state, tag, len, payload) do
+  def handle_message(%{translate?: true} = state, tag, len, payload)
+      when tag in [?P, ?B, ?C, ?D] do
+    with :ok <- PreparedStatements.validate_message(tag, payload),
+         do: do_handle_message(state, tag, len, payload)
+  end
+
+  def handle_message(state, tag, len, payload), do: do_handle_message(state, tag, len, payload)
+
+  defp do_handle_message(state, tag, len, payload) do
     case {tag, state.translate?} do
       {?P, _translate?} ->
         ParseMessageHandler.handle_message(state, len, payload)
