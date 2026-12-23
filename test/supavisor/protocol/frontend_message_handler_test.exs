@@ -129,13 +129,11 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     MessageStreamer.update_state(stream_state, &%{&1 | check_simple_query_prepare?: true})
   end
 
-  defp simple_query(query) do
-    <<?Q, byte_size(query) + 5::32, query::binary, 0>>
-  end
+  defp message(tag, payload), do: <<tag, byte_size(payload) + 4::32, payload::binary>>
 
-  defp parse_message(query) do
-    <<?P, byte_size(query) + 8::32, 0, query::binary, 0, 0::16>>
-  end
+  defp simple_query(query), do: message(?Q, <<query::binary, 0>>)
+
+  defp parse_message(query), do: message(?P, <<0, query::binary, 0, 0::16>>)
 
   defp padded_query(query, size) do
     query <> String.duplicate("x", size - byte_size(query))
@@ -785,7 +783,7 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       for {bin, known_at} <- [
             {message(?B, <<0, name.(1025)::binary, 0::48>>), 5 + 1 + 1025},
             {message(?B, <<name.(1025)::binary, 0, 0::48>>), 5 + 1025},
-            {parse.(1025), nil},
+            {parse.(1025), 5 + 1025},
             {message(?C, <<?S, name.(1025)::binary>>), 5},
             {message(?D, <<?P, name.(1025)::binary>>), 5}
           ] do
@@ -814,8 +812,6 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
 
       assert length(pkts) == length(longest)
     end
-
-    defp message(tag, payload), do: <<tag, byte_size(payload) + 4::32, payload::binary>>
 
     test "buffers a Parse, Describe and Close when only prepared statements are on", %{
       stream_state: stream_state
@@ -847,26 +843,56 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       end
     end
 
-    test "rejects a Parse over 50MB before buffering it", %{stream_state: stream_state} do
-      too_large = <<?P, 50_000_001::32>>
-      largest = <<?P, 50_000_000::32>>
-
+    test "rejects a Parse over 1MB before buffering it", %{stream_state: stream_state} do
       translating =
         stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
 
       leak_checking = stream_state |> all_off() |> with_leak_action(:log)
 
-      for stream_state <- [translating, leak_checking] do
-        assert {:error, %Supavisor.Errors.MessageTooLargeError{limit: 50_000_000}} =
-                 error = MessageStreamer.handle_packets(stream_state, too_large)
+      for {stream_state, start} <- [
+            {translating, <<"s1", 0>>},
+            {leak_checking, <<0, "select 1", 0>>}
+          ] do
+        assert {:error, %Supavisor.Errors.MessageTooLargeError{limit: 1_000_000}} =
+                 error =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_001::32, start::binary>>
+                 )
 
         assert_valid_error(error)
-        assert {:ok, _, []} = MessageStreamer.handle_packets(stream_state, largest)
-      end
 
-      # Not buffered, so there's nothing to limit.
-      assert {:ok, _, [^too_large]} =
-               MessageStreamer.handle_packets(all_off(stream_state), too_large)
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_000::32, start::binary>>
+                 )
+      end
+    end
+
+    test "streams a Parse that nothing needs whole, however large", %{stream_state: stream_state} do
+      unnamed = <<?P, 50_000_001::32, 0, "select 1", 0>>
+      query = String.duplicate("x", 1025)
+      unchecked = <<?P, 50_000_001::32, "s1", 0, query::binary>>
+
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      leak_checking = stream_state |> all_off() |> with_leak_action(:error)
+
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(translating, unnamed)
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(all_off(stream_state), unnamed)
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^unchecked]} = MessageStreamer.handle_packets(leak_checking, unchecked)
+        end)
+
+      assert log =~ "query larger than the 1024 byte limit"
+
+      # Held until it's known whether the query can be checked.
+      assert {:ok, _, []} =
+               MessageStreamer.handle_packets(leak_checking, binary_part(unchecked, 0, 1032))
     end
 
     # Otherwise the translated message would declare a length that doesn't match its content.

@@ -19,6 +19,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
     Errors.MalformedMessageError,
     Errors.StartupMessageError,
     Errors.MaxPreparedStatementsError,
+    Errors.MaxPreparedStatementsMemoryError,
     Errors.MessageTooLargeError,
     Errors.PreparedStatementNotFoundError,
     Errors.SessionLeakError,
@@ -36,6 +37,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
   @type packet_processing_result ::
           {:ok, MessageStreamer.stream_state(), [PreparedStatements.handled_pkt()] | binary()}
           | {:error, MaxPreparedStatementsError.t()}
+          | {:error, MaxPreparedStatementsMemoryError.t()}
           | {:error, SessionLeakError.t()}
           | {:error, SimpleQueryNotSupportedError.t()}
           | {:error, PreparedStatementNotFoundError.t()}

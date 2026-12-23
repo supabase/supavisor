@@ -61,8 +61,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
   """
   @spec handle_packets(stream_state(), pkt()) ::
           {:ok, stream_state(), [pkt() | tuple()]}
-          | {:error, atom() | Exception.t()}
-          | {:error, atom(), term()}
+          | {:error, Exception.t()}
   def handle_packets(acc, binary) do
     case do_handle_packets(acc, binary) do
       {:ok, acc} ->
@@ -177,29 +176,21 @@ defmodule Supavisor.Protocol.MessageStreamer do
             do: handler_module.handle_partial(handler_state, tag, len, partial_payload),
             else: :stream
 
+        remaining_len = len + 1 - byte_size(bin)
+
         case partial do
           :buffer ->
-            {:ok, stream_state(acc, pending_msg: {len + 1 - byte_size(bin), bin})}
+            {:ok, stream_state(acc, pending_msg: {remaining_len, bin})}
 
+          # Small, so copied rather than keeping the whole read it is part of alive.
           :more ->
-            {:ok, stream_state(acc, pending_bin: bin)}
+            {:ok, stream_state(acc, pending_bin: :binary.copy(bin))}
 
           :stream ->
-            {:ok,
-             stream_state(acc,
-               pkts: [bin | stream_state(acc, :pkts)],
-               in_flight_pkt: {tag, len + 1 - byte_size(bin)},
-               handle_streamed?: handled?
-             )}
+            {:ok, stream_in_flight(acc, tag, remaining_len, bin, handler_state, handled?)}
 
           {:stream, new_handler_state, pkt} ->
-            {:ok,
-             stream_state(acc,
-               pkts: [pkt | stream_state(acc, :pkts)],
-               handler_state: new_handler_state,
-               in_flight_pkt: {tag, len + 1 - byte_size(bin)},
-               handle_streamed?: false
-             )}
+            {:ok, stream_in_flight(acc, tag, remaining_len, pkt, new_handler_state, false)}
 
           {:error, _reason} = error ->
             error
@@ -209,6 +200,15 @@ defmodule Supavisor.Protocol.MessageStreamer do
       bin ->
         {:ok, stream_state(acc, pending_bin: bin)}
     end
+  end
+
+  defp stream_in_flight(acc, tag, remaining_len, pkt, handler_state, handle_streamed?) do
+    stream_state(acc,
+      pkts: [pkt | stream_state(acc, :pkts)],
+      handler_state: handler_state,
+      in_flight_pkt: {tag, remaining_len},
+      handle_streamed?: handle_streamed?
+    )
   end
 
   # `binary` starts with the message.

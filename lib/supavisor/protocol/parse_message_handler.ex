@@ -16,8 +16,7 @@ defmodule Supavisor.Protocol.ParseMessageHandler do
 
   @spec handle_message(map(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), PreparedStatements.pkt() | PreparedStatements.handled_pkt()}
-          | {:error, term()}
-          | {:error, atom(), term()}
+          | {:error, Exception.t()}
   def handle_message(state, len, payload) do
     with :ok <- check_session_leaks(state.leak_action, payload) do
       if state.translate? do

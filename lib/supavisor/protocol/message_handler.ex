@@ -42,7 +42,7 @@ defmodule Supavisor.Protocol.MessageHandler do
               | :more
               | :stream
               | {:stream, new_handler_state :: any(), output_packet :: iodata() | tuple()}
-              | {:error, reason :: atom() | Exception.t()}
+              | {:error, Exception.t()}
 
   @doc """
   Called once the last byte of a message `handle_partial/4` returned `:stream` for has been
@@ -60,6 +60,5 @@ defmodule Supavisor.Protocol.MessageHandler do
               payload :: binary()
             ) ::
               {:ok, new_handler_state :: any(), output_packet :: iodata() | tuple()}
-              | {:error, reason :: atom()}
-              | {:error, reason :: atom(), details :: term()}
+              | {:error, Exception.t()}
 end
