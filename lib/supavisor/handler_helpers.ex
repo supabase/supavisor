@@ -10,6 +10,14 @@ defmodule Supavisor.HandlerHelpers do
   def sock_close(nil), do: :ok
   def sock_close({_, nil}), do: :ok
 
+  # :ssl.close/1 waits up to 5 s for the peer to close its side, which a backend doesn't do
+  # while it runs a statement. A read_write shutdown sends close_notify without waiting, and
+  # the close that follows returns at once.
+  def sock_close({:ssl, sock}) do
+    _ = :ssl.shutdown(sock, :read_write)
+    :ssl.close(sock)
+  end
+
   def sock_close({mod, sock}), do: mod.close(sock)
 
   @spec setopts(Supavisor.sock(), term()) :: :ok | {:error, term()}
