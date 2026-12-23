@@ -727,22 +727,64 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       assert forwarded(stream_state, second) == [?f]
     end
 
-    test "buffers a Bind when prepared statements are enabled", %{stream_state: stream_state} do
-      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
-      {first, second, _forwarded} = split_send(stream_state, @bind, 8)
+    test "streams a named Bind once its names arrive, wherever it is split", %{
+      stream_state: stream_state
+    } do
+      {:ok, stream_state, [{:parse_pkt, name, parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @named_parse)
 
-      assert first == []
-      assert [{:bind_pkt, _name, _bind, _parse}] = second
+      {:ok, _, [{:bind_pkt, ^name, whole_bind, ^parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @bind)
+
+      # Tag, length, portal name and statement name.
+      names_end = 5 + 1 + 3
+
+      for at <- 1..(byte_size(@bind) - 1) do
+        {first, second, forwarded} = split_send(stream_state, @bind, at)
+
+        if at < names_end do
+          assert first == []
+          assert [{:bind_pkt, ^name, ^whole_bind, ^parse_pkt}] = second
+        else
+          assert [{:bind_pkt, ^name, bind_start, ^parse_pkt}] = first
+          assert second == [binary_part(@bind, at, byte_size(@bind) - at)]
+          assert bind_start <> hd(second) == whole_bind
+        end
+
+        assert forwarded == [{:ps, ?P}, {:ps, ?B}]
+
+        # Recorded in the write that has the packet, since the DbHandler matches them.
+        in_first = if first == [], do: [{:ps, ?P}], else: [{:ps, ?P}, {:ps, ?B}]
+        assert forwarded(stream_state, binary_part(@bind, 0, at)) == in_first
+      end
+    end
+
+    test "streams an unnamed Bind verbatim", %{stream_state: stream_state} do
+      bin = <<?B, 22::32, 0, 0, 0::16, 1::16, 6::32, "abcdef", 0::16>>
+
+      assert {[], [^bin], [?B]} = split_send(stream_state, bin, 6)
+
+      {first, second, forwarded} = split_send(stream_state, bin, 10)
+      assert first == [binary_part(bin, 0, 10)]
+      assert IO.iodata_to_binary([first, second]) == bin
+      assert forwarded == [?B]
+    end
+
+    test "rejects a Bind for an unknown statement once its names arrive", %{
+      stream_state: stream_state
+    } do
+      assert {:error, %Supavisor.Errors.PreparedStatementNotFoundError{name: "s1"}} =
+               MessageStreamer.handle_packets(stream_state, binary_part(@bind, 0, 12))
     end
 
     # Sizes don't include the null terminator.
-    test "rejects a name over 1024 bytes", %{stream_state: stream_state} do
+    test "rejects a name over 1024 bytes as soon as it arrives", %{stream_state: stream_state} do
       name = fn size -> <<String.duplicate("n", size)::binary, 0>> end
       parse = fn size -> message(?P, name.(size) <> <<"select 1", 0, 0::16>>) end
 
       for {bin, known_at} <- [
-            {message(?B, <<0, name.(1025)::binary, 0::48>>), nil},
-            {message(?B, <<name.(1025)::binary, 0, 0::48>>), nil},
+            {message(?B, <<0, name.(1025)::binary, 0::48>>), 5 + 1 + 1025},
+            {message(?B, <<name.(1025)::binary, 0, 0::48>>), 5 + 1025},
             {parse.(1025), nil},
             {message(?C, <<?S, name.(1025)::binary>>), 5},
             {message(?D, <<?P, name.(1025)::binary>>), 5}

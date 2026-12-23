@@ -142,11 +142,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
     with {:ok, _after_name} <- skip_name(payload), do: :ok
   end
 
-  defp check_message(?B, payload) do
-    with {:ok, after_portal} <- skip_name(payload),
-         {:ok, _after_statement} <- skip_name(after_portal),
-         do: :ok
-  end
+  defp check_message(?B, payload), do: check_bind_names(payload)
 
   # Nothing can follow the name.
   defp check_message(tag, <<type, name::binary>>) when tag in [?C, ?D] and type in [?S, ?P] do
@@ -154,6 +150,20 @@ defmodule Supavisor.Protocol.PreparedStatements do
   end
 
   defp check_message(_tag, _payload), do: :malformed
+
+  @doc """
+  Checks the portal and statement names in a Bind (B) payload, which may be incomplete.
+
+  Returns `:incomplete` if there may be more of them to come.
+  """
+  @spec check_bind_names(binary()) ::
+          :ok | :incomplete | {:error, Supavisor.Errors.MessageTooLargeError.t()}
+  def check_bind_names(payload) do
+    with {:ok, after_portal} <- skip_name(payload),
+         {:ok, _after_statement} <- skip_name(after_portal) do
+      :ok
+    end
+  end
 
   defp skip_name(binary) do
     # Only looks for the terminator where it can still be.
@@ -176,6 +186,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
 
   @doc """
   Handles a Bind (B) message for prepared statements.
+
+  The payload may be incomplete, as long as it has both names. The Bind packet returned is then
+  missing the same bytes at the end. `len` is always the length of the whole message.
   """
   @spec handle_bind_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}

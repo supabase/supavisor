@@ -30,7 +30,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
             pending_msg: {remaining_len :: pos_integer(), iodata()} | nil,
             pkts: [binary() | tuple()],
             in_flight_pkt: {tag :: binary(), remaining_len :: non_neg_integer()} | nil,
-            # Whether the message in flight is one handle_partial/3 chose to stream, so
+            # Whether handle_partial/4 returned :stream for the message in flight, so
             # handle_streamed/2 is due when it completes.
             handle_streamed?: boolean()
           )
@@ -167,18 +167,22 @@ defmodule Supavisor.Protocol.MessageStreamer do
         {:error, %MalformedMessageError{tag: tag}}
 
       # Incomplete message with known len
-      <<tag, len::32, _rest::binary>> = bin ->
+      <<tag, len::32, partial_payload::binary>> = bin ->
         handler_module = stream_state(acc, :handler_module)
+        handler_state = stream_state(acc, :handler_state)
         handled? = tag in handler_module.handled_message_types()
 
         partial =
           if handled?,
-            do: handler_module.handle_partial(stream_state(acc, :handler_state), tag, len),
+            do: handler_module.handle_partial(handler_state, tag, len, partial_payload),
             else: :stream
 
         case partial do
           :buffer ->
             {:ok, stream_state(acc, pending_msg: {len + 1 - byte_size(bin), bin})}
+
+          :more ->
+            {:ok, stream_state(acc, pending_bin: bin)}
 
           :stream ->
             {:ok,
@@ -186,6 +190,15 @@ defmodule Supavisor.Protocol.MessageStreamer do
                pkts: [bin | stream_state(acc, :pkts)],
                in_flight_pkt: {tag, len + 1 - byte_size(bin)},
                handle_streamed?: handled?
+             )}
+
+          {:stream, new_handler_state, pkt} ->
+            {:ok,
+             stream_state(acc,
+               pkts: [pkt | stream_state(acc, :pkts)],
+               handler_state: new_handler_state,
+               in_flight_pkt: {tag, len + 1 - byte_size(bin)},
+               handle_streamed?: false
              )}
 
           {:error, _reason} = error ->

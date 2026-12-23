@@ -7,6 +7,7 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
   import Supavisor.Asserts
 
   require Supavisor
+  require Supavisor.Protocol.MessageStreamer, as: MessageStreamer
 
   alias Supavisor.Support.ProtocolClient
 
@@ -898,6 +899,103 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
     assert_released(tenant)
   end
 
+  # The Bind is forwarded as it arrives, so its start reaches the backend, along with the Parse
+  # if the backend needs it, before the client has sent the rest.
+  for prepared? <- [true, false] do
+    @tag named_prepared_statements: true, prepared?: prepared?
+    test "forwards a large Bind as it arrives, with the statement prepared: #{prepared?}", %{
+      tenant: tenant,
+      prepared?: prepared?
+    } do
+      sock = connect(tenant)
+      :ok = :gen_tcp.send(sock, [parse("stmt", "SELECT md5($1::text)"), @sync])
+      assert tags(recv_rfqs(sock, 1)) == [?1, ?Z]
+      assert_released(tenant)
+
+      # Takes the backend that has the statement.
+      if not prepared? do
+        holder = connect(tenant)
+        :ok = :gen_tcp.send(holder, query("BEGIN"))
+        assert statuses(recv_rfqs(holder, 1)) == [?T]
+      end
+
+      param = :binary.copy("0123456789abcdef", 256 * 1024)
+      <<first::binary-size(100_000), rest::binary>> = bind("", "stmt", [param])
+      :ok = :gen_tcp.send(sock, first)
+
+      client = client_handler(tenant, sock)
+
+      assert_eventually(20, 50, fn ->
+        {_state, data} = :sys.get_state(client)
+
+        match?(
+          MessageStreamer.stream_state(in_flight_pkt: {?B, _}, pending_msg: nil),
+          data.stream_state
+        )
+      end)
+
+      :ok = :gen_tcp.send(sock, [rest, execute(""), @sync])
+
+      pkts = recv_rfqs(sock, 1)
+      assert error_codes(pkts) == []
+      assert rows(pkts) == [[Base.encode16(:crypto.hash(:md5, param), case: :lower)]]
+      assert tags(pkts) == [?2, ?D, ?C, ?Z]
+      refute_more(sock)
+
+      # The backend is left usable, with the statement prepared.
+      :ok = :gen_tcp.send(sock, [bind("", "stmt", ["a"]), execute(""), @sync])
+      assert tags(recv_rfqs(sock, 1)) == [?2, ?D, ?C, ?Z]
+      refute_more(sock)
+    end
+  end
+
+  @tag named_prepared_statements: true
+  test "finishes a partly forwarded Bind on its backend after the previous query's reply", %{
+    tenant: tenant
+  } do
+    sock = connect(tenant)
+    :ok = :gen_tcp.send(sock, [parse("stmt", "SELECT $1::text"), @sync])
+    assert tags(recv_rfqs(sock, 1)) == [?1, ?Z]
+
+    <<first::binary-size(15), rest::binary>> = bind("", "stmt", ["abcdef"])
+    :ok = :gen_tcp.send(sock, [query("SELECT 1"), first])
+    assert rows(recv_rfqs(sock, 1)) == [["1"]]
+
+    # The pool hands out the most recently returned backend, so if it was released with the
+    # Bind half sent, the other client would get it.
+    other = connect(tenant)
+    :ok = :gen_tcp.send(other, query("SELECT 2"))
+    assert rows(recv_rfqs(other, 1)) == [["2"]]
+    assert_eventually(20, 50, fn -> checked_out(tenant) == 1 end)
+
+    :ok = :gen_tcp.send(sock, [rest, execute(""), @sync])
+    pkts = recv_rfqs(sock, 1)
+    assert error_codes(pkts) == []
+    assert rows(pkts) == [["abcdef"]]
+    refute_more(sock)
+    assert_released(tenant)
+  end
+
+  # The backend reads and drops the rest of the Bind, so it can't be released before that.
+  @tag named_prepared_statements: true
+  test "finishes a partly forwarded Bind ignored after an error", %{tenant: tenant} do
+    sock = connect(tenant)
+    :ok = :gen_tcp.send(sock, [parse("stmt", "SELECT $1::text"), @sync])
+    assert tags(recv_rfqs(sock, 1)) == [?1, ?Z]
+
+    <<first::binary-size(15), rest::binary>> = bind("", "stmt", ["abcdef"])
+    :ok = :gen_tcp.send(sock, [extended("SELECT 1/0"), first])
+    assert error_codes(recv_until(sock, &(error_codes(&1) != []))) == ["22012"]
+
+    :ok = :gen_tcp.send(sock, [rest, execute(""), @sync])
+    assert tags(recv_rfqs(sock, 1)) == [?Z]
+    assert_released(tenant)
+
+    :ok = :gen_tcp.send(sock, [bind("", "stmt", ["a"]), execute(""), @sync])
+    assert rows(recv_rfqs(sock, 1)) == [["a"]]
+    refute_more(sock)
+  end
+
   @tag named_prepared_statements: true
   test "rejects malformed and oversized messages", %{tenant: tenant} do
     for {bin, code} <- [
@@ -920,6 +1018,23 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
     sock = connect(tenant)
     :ok = :gen_tcp.send(sock, query("SELECT 1"))
     assert rows(recv_rfqs(sock, 1)) == [["1"]]
+  end
+
+  @tag named_prepared_statements: true
+  test "doesn't return a backend to the pool when the client leaves mid-Bind", %{tenant: tenant} do
+    sock = connect(tenant)
+    :ok = :gen_tcp.send(sock, [parse("stmt", "SELECT $1::text"), @sync])
+    assert tags(recv_rfqs(sock, 1)) == [?1, ?Z]
+    assert_released(tenant)
+
+    :ok = :gen_tcp.send(sock, binary_part(bind("", "stmt", ["abcdef"]), 0, 15))
+    assert_eventually(20, 50, fn -> checked_out(tenant) == 1 end)
+    :ok = :gen_tcp.close(sock)
+    assert_released(tenant)
+
+    other = connect(tenant)
+    :ok = :gen_tcp.send(other, query("SELECT 2"))
+    assert rows(recv_rfqs(other, 1)) == [["2"]]
   end
 
   defp connect(tenant) do

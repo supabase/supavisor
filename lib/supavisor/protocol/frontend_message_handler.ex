@@ -15,13 +15,18 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   packets are recorded as `{:ps, tag}`, since the DbHandler decides what is sent for them.
 
   A message that arrives over several reads is held until complete only if an enabled
-  feature reads its payload: prepared statements for P, B, C and D, and the checks above
-  for P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded
-  in the write that completes it, as a held message would be.
+  feature reads its payload: prepared statements for P, C and D, and the checks above for
+  P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded in
+  the write that completes it, as a held message would be.
 
   A Parse that would be held is rejected as soon as its length is known if it's over
   `@max_buffered_parse_size`, and so is a Close or Describe with a name that's too long. A Query
   too large to be checked is forwarded as it arrives.
+
+  A Bind can carry megabytes of parameters, but prepared statements only need the names it
+  starts with. So it is held just until those arrive. If it uses a named statement, what
+  arrived so far is handled as a prepared statement packet, recorded in that same write since
+  that's the one the DbHandler decides on, and the rest is forwarded as it arrives.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
@@ -63,13 +68,19 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   # A message whose payload no enabled feature reads is forwarded as it arrives, so a large
   # one isn't held in memory whole.
   @impl true
-  def handle_partial(%{translate?: true}, ?B, _len), do: :buffer
+  def handle_partial(%{translate?: true} = state, ?B, len, partial_payload) do
+    case PreparedStatements.check_bind_names(partial_payload) do
+      :ok -> stream_bind(state, len, partial_payload)
+      :incomplete -> :more
+      {:error, _} = error -> error
+    end
+  end
 
-  def handle_partial(%{translate?: true}, tag, len) when tag in [?C, ?D] do
+  def handle_partial(%{translate?: true}, tag, len, _partial_payload) when tag in [?C, ?D] do
     with :ok <- PreparedStatements.check_close_or_describe_len(len), do: :buffer
   end
 
-  def handle_partial(state, ?P, len) do
+  def handle_partial(state, ?P, len, _partial_payload) do
     cond do
       not state.translate? and state.leak_action == :ignore ->
         :stream
@@ -82,7 +93,7 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
     end
   end
 
-  def handle_partial(state, ?Q, len) do
+  def handle_partial(state, ?Q, len, _partial_payload) do
     # Without the length and the null terminator.
     query_size = len - 5
 
@@ -99,7 +110,21 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
     end
   end
 
-  def handle_partial(_state, _tag, _len), do: :stream
+  def handle_partial(_state, _tag, _len, _partial_payload), do: :stream
+
+  defp stream_bind(state, len, partial_payload) do
+    case PreparedStatements.handle_bind_message(state.prepared_statements, len, partial_payload) do
+      {:ok, new_ps_state, pkt} when is_tuple(pkt) ->
+        {:stream, record(%{state | prepared_statements: new_ps_state}, {:ps, ?B}), pkt}
+
+      # The unnamed statement needs no translation.
+      {:ok, _ps_state, _pkt} ->
+        :stream
+
+      error ->
+        error
+    end
+  end
 
   # Recorded in the write that completes the message.
   @impl true

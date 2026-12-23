@@ -17,7 +17,7 @@ defmodule Supavisor.Protocol.MessageStreamerTest do
     def init_state, do: %{counter: 0}
 
     @impl true
-    def handle_partial(_state, _tag, _len), do: :buffer
+    def handle_partial(_state, _tag, _len, _partial), do: :buffer
 
     @impl true
     def handle_streamed(state, _tag), do: state
@@ -206,7 +206,7 @@ defmodule Supavisor.Protocol.MessageStreamerTest do
     def init_state, do: %{handled: [], streamed: []}
 
     @impl true
-    def handle_partial(_state, _tag, _len), do: :stream
+    def handle_partial(_state, _tag, _len, _partial), do: :stream
 
     @impl true
     def handle_streamed(state, tag), do: %{state | streamed: [tag | state.streamed]}

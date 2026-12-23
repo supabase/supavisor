@@ -9,8 +9,8 @@ defmodule Supavisor.Protocol.MessageHandler do
   @doc """
   Returns a list of message tags (bytes) that this handler processes.
 
-  Only messages with these tags will be passed to handle_message/4, or to
-  handle_streamed/2 when handle_partial/3 chose to stream them.
+  Only messages with these tags will be passed to handle_message/4, or to handle_partial/4
+  when they arrive incomplete.
   """
   @callback handled_message_types() :: [byte()]
 
@@ -20,16 +20,33 @@ defmodule Supavisor.Protocol.MessageHandler do
   @callback init_state() :: any()
 
   @doc """
-  Called when a message of an interested type arrives incomplete. `:buffer` holds it until
-  complete and then passes it to `handle_message/4`. `:stream` forwards it as it arrives, and
-  calls `handle_streamed/2` instead once its last byte has been forwarded. An error rejects it
-  before it is held.
+  Called when a message of an interested type arrives incomplete, with the part of its payload
+  that is already here.
+
+  - `:buffer` holds the message until complete and then passes it to `handle_message/4`.
+  - `:more` holds what is here until the next read, and then decides again. What is held is
+    copied and looked at again on every read, so the handler must bound how much it holds.
+  - `:stream` forwards the message as it arrives, and calls `handle_streamed/2` once its last
+    byte has been forwarded.
+  - `{:stream, new_handler_state, output_packet}` forwards `output_packet` in place of the part
+    that is here, and the rest of the message as it arrives. The message counts as handled, so
+    `handle_streamed/2` isn't called for it.
   """
-  @callback handle_partial(handler_state :: any(), tag :: byte(), len :: non_neg_integer()) ::
-              :buffer | :stream | {:error, Exception.t()}
+  @callback handle_partial(
+              handler_state :: any(),
+              tag :: byte(),
+              len :: non_neg_integer(),
+              partial_payload :: binary()
+            ) ::
+              :buffer
+              | :more
+              | :stream
+              | {:stream, new_handler_state :: any(), output_packet :: iodata() | tuple()}
+              | {:error, reason :: atom() | Exception.t()}
 
   @doc """
-  Called once the last byte of a message `handle_partial/3` chose to stream has been forwarded.
+  Called once the last byte of a message `handle_partial/4` returned `:stream` for has been
+  forwarded.
   """
   @callback handle_streamed(handler_state :: any(), tag :: byte()) :: new_handler_state :: any()
 
