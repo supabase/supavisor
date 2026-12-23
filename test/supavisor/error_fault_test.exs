@@ -73,7 +73,14 @@ defmodule Supavisor.ErrorFaultTest do
     test "circuit breaker depends on the operation that tripped" do
       assert fault(%Errors.CircuitBreakerError{operation: :auth_error}) == :user
       assert fault(%Errors.CircuitBreakerError{operation: :get_secrets}) == :supavisor
-      assert fault(%Errors.CircuitBreakerError{operation: :db_connection}) == :supavisor
+
+      assert fault(%Errors.CircuitBreakerError{operation: :get_secrets, fault: :database}) ==
+               :database
+
+      assert fault(%Errors.CircuitBreakerError{operation: :db_connection, fault: :database}) ==
+               :database
+
+      assert fault(%Errors.CircuitBreakerError{operation: :auth_error, fault: :database}) == :user
     end
 
     test "failures on our side are supavisor's" do

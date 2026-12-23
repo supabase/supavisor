@@ -267,11 +267,22 @@ defmodule Supavisor.ClientAuthentication do
       {:error, %Supavisor.Errors.CircuitBreakerError{}} = error ->
         error
 
-      {:error, _} = error ->
-        Supavisor.CircuitBreaker.record_failure(tenant.external_id, :get_secrets)
+      {:error, reason} = error ->
+        Supavisor.CircuitBreaker.record_failure(
+          tenant.external_id,
+          :get_secrets,
+          failure_fault(reason)
+        )
+
         error
     end
   end
+
+  defp failure_fault(%{__struct__: mod} = error) do
+    if function_exported?(mod, :fault, 1), do: mod.fault(error), else: :supavisor
+  end
+
+  defp failure_fault(_), do: :supavisor
 
   # Both paths store the fetched secrets in the cache, and return whether they changed it.
   defp fetch_from_secret_checker_or_auth_query(id, tenant, manager_secrets) do

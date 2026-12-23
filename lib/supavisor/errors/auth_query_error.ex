@@ -59,6 +59,8 @@ defmodule Supavisor.Errors.AuthQueryError do
   def fault(%{reason: :query_failed, details: %Postgrex.Error{}}), do: :user
   def fault(%{reason: :query_failed}), do: :database
   def fault(%{reason: :connection_failed}), do: :database
+  # Could be a slow tenant database or our SecretChecker; counted as the database for SLOs.
+  def fault(%{reason: :timeout}), do: :database
 
   def fault(%{reason: reason})
       when reason in [
