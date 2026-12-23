@@ -14,7 +14,25 @@ defmodule Supavisor.Protocol.MessageHandlerHelpers do
   @max_normal_parse_size 512
   @max_parsed_query_size 1024
 
+  @doc """
+  Returns whether a query of `query_size` bytes is too large to be checked.
+  """
+  @spec too_large?(integer()) :: boolean()
+  def too_large?(query_size), do: query_size > @max_parsed_query_size
+
+  @spec warn_too_large(pos_integer()) :: :ok
+  def warn_too_large(query_size) do
+    warn_skipped(
+      "query of #{query_size} bytes, larger than the #{@max_parsed_query_size} byte limit"
+    )
+  end
+
   @spec parse_query(binary()) :: {:ok, PgParser.parsed()} | :skip
+  def parse_query(query) when byte_size(query) > @max_parsed_query_size do
+    warn_too_large(byte_size(query))
+    :skip
+  end
+
   def parse_query(query) do
     case parse(query) do
       {:ok, _parsed} = ok ->
@@ -25,24 +43,22 @@ defmodule Supavisor.Protocol.MessageHandlerHelpers do
         :skip
 
       {:error, reason} ->
-        Logger.warning("skipped transaction mode checks for #{format_reason(reason, query)}")
+        warn_skipped(format_reason(reason))
         :skip
     end
   end
 
-  defp parse(query) when byte_size(query) > @max_parsed_query_size, do: {:error, :too_large}
+  defp warn_skipped(reason),
+    do: Logger.warning("skipped transaction mode checks for #{reason}")
 
   defp parse(query) when byte_size(query) > @max_normal_parse_size,
     do: PgParser.parse_dirty(query)
 
   defp parse(query), do: PgParser.parse(query)
 
-  defp format_reason(:too_large, query),
-    do: "query of #{byte_size(query)} bytes, larger than the #{@max_parsed_query_size} byte limit"
-
-  defp format_reason(:too_complex, _query),
+  defp format_reason(:too_complex),
     do: "query with long runs of operator characters"
 
-  defp format_reason(:invalid_utf8, _query),
+  defp format_reason(:invalid_utf8),
     do: "query that is not valid UTF-8, client_encoding other than UTF8 is not supported"
 end

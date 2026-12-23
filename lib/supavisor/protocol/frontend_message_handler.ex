@@ -20,13 +20,15 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   in the write that completes it, as a held message would be.
 
   A Parse that would be held is rejected as soon as its length is known if it's over
-  `@max_buffered_parse_size`, and so is a Close or Describe with a name that's too long.
+  `@max_buffered_parse_size`, and so is a Close or Describe with a name that's too long. A Query
+  too large to be checked is forwarded as it arrives.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
 
   alias Supavisor.Errors.MessageTooLargeError
   alias Supavisor.Protocol.BackendConnection
+  alias Supavisor.Protocol.MessageHandlerHelpers
   alias Supavisor.Protocol.ParseMessageHandler
   alias Supavisor.Protocol.PreparedStatements
   alias Supavisor.Protocol.SimpleQueryHandler
@@ -80,10 +82,21 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
     end
   end
 
-  def handle_partial(state, ?Q, _len) do
-    if state.leak_action != :ignore or state.check_simple_query_prepare?,
-      do: :buffer,
-      else: :stream
+  def handle_partial(state, ?Q, len) do
+    # Without the length and the null terminator.
+    query_size = len - 5
+
+    cond do
+      state.leak_action == :ignore and not state.check_simple_query_prepare? ->
+        :stream
+
+      MessageHandlerHelpers.too_large?(query_size) ->
+        MessageHandlerHelpers.warn_too_large(query_size)
+        :stream
+
+      true ->
+        :buffer
+    end
   end
 
   def handle_partial(_state, _tag, _len), do: :stream

@@ -845,6 +845,33 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       end
     end
 
+    test "streams a Query too large to be checked, with a warning", %{
+      stream_state: stream_state
+    } do
+      stream_state = all_off(stream_state)
+
+      for stream_state <- [
+            with_leak_action(stream_state, :error),
+            with_simple_query_prepare_check(stream_state)
+          ] do
+        bin = simple_query(padded_query("SELECT 1; --", 1025))
+
+        log =
+          capture_log(fn ->
+            {first, second, forwarded} = split_send(stream_state, bin, 5)
+            assert first == [binary_part(bin, 0, 5)]
+            assert IO.iodata_to_binary([first, second]) == bin
+            assert forwarded == [?Q]
+          end)
+
+        assert log =~ "query of 1025 bytes, larger than the 1024 byte limit"
+
+        # Small enough to be checked.
+        bin = simple_query(padded_query("SELECT 1; --", 1024))
+        assert {[], [^bin], [?Q]} = split_send(stream_state, bin, 5)
+      end
+    end
+
     test "buffers a Query when the prepare check is on", %{stream_state: stream_state} do
       stream_state = stream_state |> all_off() |> with_simple_query_prepare_check()
       bin = simple_query("SELECT 1")
