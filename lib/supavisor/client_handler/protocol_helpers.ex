@@ -16,6 +16,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
   alias Supavisor.{
     ClientHandler.StartupParams,
     Errors.InvalidUserInfoError,
+    Errors.MalformedMessageError,
     Errors.StartupMessageError,
     Errors.MaxPreparedStatementsError,
     Errors.PreparedStatementNotFoundError,
@@ -37,6 +38,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
           | {:error, SessionLeakError.t()}
           | {:error, SimpleQueryNotSupportedError.t()}
           | {:error, PreparedStatementNotFoundError.t()}
+          | {:error, MalformedMessageError.t()}
 
   ## Startup Packet Processing
 

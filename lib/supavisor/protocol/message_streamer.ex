@@ -7,6 +7,8 @@ defmodule Supavisor.Protocol.MessageStreamer do
   MessageHandler behaviour.
   """
 
+  alias Supavisor.Errors.MalformedMessageError
+
   require Record
 
   Record.defrecord(
@@ -54,12 +56,12 @@ defmodule Supavisor.Protocol.MessageStreamer do
   @doc """
   Handles incoming packet data and returns processed packets.
 
-  Errors are dependent on the message handler implementation
+  Errors are dependent on the message handler implementation, except for
+  `Supavisor.Errors.MalformedMessageError`
   """
   @spec handle_packets(stream_state(), pkt()) ::
           {:ok, stream_state(), [pkt() | tuple()]}
-          | {:error, atom()}
-          | {:error, atom(), term()}
+          | {:error, Exception.t()}
   def handle_packets(acc, binary) do
     case do_handle_packets(acc, binary) do
       {:ok, acc} ->
@@ -158,6 +160,12 @@ defmodule Supavisor.Protocol.MessageStreamer do
           err ->
             err
         end
+
+      # The length includes itself, so a message with one under 4 would never complete. It's a
+      # signed Int32 in the protocol, and a handler that rewrites a message of a larger length
+      # could wrap it.
+      <<tag, len::32, _rest::binary>> when len < 4 or len > 0x7FFFFFFF ->
+        {:error, %MalformedMessageError{tag: tag}}
 
       # Incomplete message with known len
       <<tag, len::32, _rest::binary>> = bin ->
