@@ -124,6 +124,17 @@ defmodule Supavisor.Protocol.PreparedStatements do
   end
 
   @doc """
+  Extracts the statement name from a Parse (P) payload, which may be incomplete.
+
+  Returns `:incomplete` if there may be more of it to come.
+  """
+  @spec parse_name(binary()) ::
+          {:ok, statement_name(), rest :: binary()}
+          | :incomplete
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
+  def parse_name(payload), do: extract_name(payload)
+
+  @doc """
   Extracts the portal and statement names from a Bind (B) payload, which may be incomplete.
 
   Returns `:incomplete` if there may be more of them to come.

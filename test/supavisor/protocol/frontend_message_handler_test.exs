@@ -792,23 +792,20 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     end
 
     # Sizes don't include the null terminator.
-    test "rejects a name over 1024 bytes", %{stream_state: stream_state} do
+    test "rejects a name over 1024 bytes as soon as it arrives", %{stream_state: stream_state} do
       name = fn size -> <<String.duplicate("n", size)::binary, 0>> end
       parse = fn size -> message(?P, name.(size) <> <<"select 1", 0, 0::16>>) end
       name_too_long = %Supavisor.Errors.NameTooLongError{limit: 1024}
       too_large = &%Supavisor.Errors.MessageTooLargeError{tag: &1, limit: 1030}
 
-      # A Bind is rejected once the name arrives, a Close or Describe once its length is known,
-      # and a Parse once whole.
+      # A Close or Describe only has room for a name, so it's rejected once its length is known.
       for {bin, known_at, expected} <- [
             {message(?B, <<0, name.(1025)::binary, 0::48>>), 5 + 1 + 1025, name_too_long},
             {message(?B, <<name.(1025)::binary, 0, 0::48>>), 5 + 1025, name_too_long},
-            {parse.(1025), nil, name_too_long},
+            {parse.(1025), 5 + 1025, name_too_long},
             {message(?C, <<?S, name.(1025)::binary>>), 5, too_large.(?C)},
             {message(?D, <<?P, name.(1025)::binary>>), 5, too_large.(?D)}
           ] do
-        known_at = known_at || byte_size(bin)
-
         for at <- [known_at, byte_size(bin)] do
           assert {:error, ^expected} =
                    error = MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, at))
@@ -888,6 +885,16 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
                    <<?P, 1_000_000::32, start::binary>>
                  )
       end
+    end
+
+    test "streams an unnamed Parse, even over 1MB", %{stream_state: stream_state} do
+      unnamed = <<?P, 1_000_001::32, 0, "select 1", 0>>
+
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(translating, unnamed)
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(all_off(stream_state), unnamed)
     end
 
     # Otherwise the translated message would declare a length that doesn't match its content.

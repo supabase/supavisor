@@ -23,6 +23,9 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   name is too long, and so is a Parse over `@max_buffered_parse_size`. A Query too large to be
   checked is forwarded as it arrives.
 
+  With prepared statements and without the leak check, a Parse is buffered just until its name
+  arrives. An unnamed one is then forwarded as it arrives, since only a named one is stored.
+
   A Bind can carry megabytes of parameters, but prepared statements only need the names it
   starts with. So it is buffered just until those arrive. If it uses a named statement, what
   arrived so far is handled as a prepared statement packet, recorded in that same write since
@@ -85,12 +88,19 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   def handle_partial(%{translate?: false, leak_action: :ignore}, ?P, _len, _partial_payload),
     do: :stream
 
-  # TODO: Rejects any Parse over the limit, even one nothing needs whole, such as an unnamed
-  # one. Those should be forwarded as they arrive instead.
-  def handle_partial(_state, ?P, len, _partial_payload) when len > @max_buffered_parse_size,
-    do: {:error, %MessageTooLargeError{tag: ?P, limit: @max_buffered_parse_size}}
+  def handle_partial(%{translate?: true, leak_action: :ignore}, ?P, len, partial_payload) do
+    case PreparedStatements.parse_name(partial_payload) do
+      # Stored whole, to prepare it on other backends.
+      {:ok, name, _rest} when name != "" -> buffer_parse(len)
+      {:ok, _name, _rest} -> :stream
+      :incomplete -> :more
+      {:error, _} = error -> error
+    end
+  end
 
-  def handle_partial(_state, ?P, _len, _partial_payload), do: :buffer
+  # TODO: With the leak check, rejects any Parse over the limit, even one whose query is too
+  # large to be checked. That one should be forwarded as it arrives instead.
+  def handle_partial(_state, ?P, len, _partial_payload), do: buffer_parse(len)
 
   def handle_partial(state, ?Q, len, _partial_payload) do
     # Without the length and the null terminator.
@@ -104,6 +114,11 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   end
 
   def handle_partial(_state, _tag, _len, _partial_payload), do: :stream
+
+  defp buffer_parse(len) when len > @max_buffered_parse_size,
+    do: {:error, %MessageTooLargeError{tag: ?P, limit: @max_buffered_parse_size}}
+
+  defp buffer_parse(_len), do: :buffer
 
   defp stream_bind(state, len, partial_payload) do
     case PreparedStatements.handle_bind_message(state.prepared_statements, len, partial_payload) do
