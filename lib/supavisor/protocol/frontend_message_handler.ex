@@ -18,6 +18,9 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   feature reads its payload: prepared statements for P, B, C and D, and the checks above
   for P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded
   in the write that completes it, as a held message would be.
+
+  A Close or Describe that would be buffered is rejected as soon as its length shows its
+  name is too long.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
@@ -55,6 +58,10 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   # A message whose payload no enabled feature reads is forwarded as it arrives, so a large
   # one isn't held in memory whole.
   @impl true
+  def handle_partial(%{translate?: true}, tag, len) when tag in [?C, ?D] do
+    with :ok <- PreparedStatements.check_close_or_describe_len(tag, len), do: :buffer
+  end
+
   def handle_partial(state, tag, _len) do
     leak_check? = state.leak_action != :ignore
 

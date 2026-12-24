@@ -737,18 +737,28 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     test "rejects a name over 1024 bytes", %{stream_state: stream_state} do
       name = fn size -> <<String.duplicate("n", size)::binary, 0>> end
       parse = fn size -> message(?P, name.(size) <> <<"select 1", 0, 0::16>>) end
+      name_too_long = %Supavisor.Errors.NameTooLongError{limit: 1024}
+      too_large = &%Supavisor.Errors.MessageTooLargeError{tag: &1, limit: 1030}
 
-      for bin <- [
-            message(?B, <<0, name.(1025)::binary, 0::48>>),
-            message(?B, <<name.(1025)::binary, 0, 0::48>>),
-            parse.(1025),
-            message(?C, <<?S, name.(1025)::binary>>),
-            message(?D, <<?P, name.(1025)::binary>>)
+      # A Close or Describe is rejected once its length is known, the others once whole.
+      for {bin, known_at, expected} <- [
+            {message(?B, <<0, name.(1025)::binary, 0::48>>), nil, name_too_long},
+            {message(?B, <<name.(1025)::binary, 0, 0::48>>), nil, name_too_long},
+            {parse.(1025), nil, name_too_long},
+            {message(?C, <<?S, name.(1025)::binary>>), 5, too_large.(?C)},
+            {message(?D, <<?P, name.(1025)::binary>>), 5, too_large.(?D)}
           ] do
-        assert {:error, %Supavisor.Errors.NameTooLongError{limit: 1024}} =
-                 error = MessageStreamer.handle_packets(stream_state, bin)
+        known_at = known_at || byte_size(bin)
 
-        assert_valid_error(error)
+        for at <- [known_at, byte_size(bin)] do
+          assert {:error, ^expected} =
+                   error = MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, at))
+
+          assert_valid_error(error)
+        end
+
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, known_at - 1))
       end
 
       longest = [

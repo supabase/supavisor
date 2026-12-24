@@ -50,6 +50,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
   # In bytes, for each name, without its null terminator.
   @name_limit 1024
 
+  # A Close or Describe is its length, a type byte and a null-terminated name.
+  @max_close_or_describe_len 4 + 1 + @name_limit + 1
+
   @doc """
   Initializes a new prepared statement storage.
   """
@@ -161,11 +164,22 @@ defmodule Supavisor.Protocol.PreparedStatements do
   end
 
   @doc """
+  Checks the length of a Close (C) or Describe (D) message, which only carries a name.
+  """
+  @spec check_close_or_describe_len(byte(), non_neg_integer()) ::
+          :ok | {:error, Supavisor.Errors.MessageTooLargeError.t()}
+  def check_close_or_describe_len(tag, len) when len > @max_close_or_describe_len,
+    do: close_or_describe_too_large(tag)
+
+  def check_close_or_describe_len(_tag, _len), do: :ok
+
+  @doc """
   Handles a Close (C) message for prepared statements.
   """
   @spec handle_close_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.MessageTooLargeError.t()}
           | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_close_message(client_statements, len, payload) do
     case close_or_describe_name(?C, payload) do
@@ -198,6 +212,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.PreparedStatementNotFoundError.t()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.MessageTooLargeError.t()}
           | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_describe_message(client_statements, len, payload) do
     case close_or_describe_name(?D, payload) do
@@ -221,6 +236,10 @@ defmodule Supavisor.Protocol.PreparedStatements do
   end
 
   # A Close or Describe payload is a type byte and a name, with nothing after it.
+  defp close_or_describe_name(tag, payload)
+       when byte_size(payload) + 4 > @max_close_or_describe_len,
+       do: close_or_describe_too_large(tag)
+
   defp close_or_describe_name(tag, <<type, rest::binary>>) when type in [?S, ?P] do
     case complete(tag, extract_name(rest)) do
       {:ok, name, <<>>} -> {:ok, type, name}
@@ -256,6 +275,10 @@ defmodule Supavisor.Protocol.PreparedStatements do
   defp complete(_tag, result), do: result
 
   defp malformed(tag), do: {:error, %Supavisor.Errors.MalformedMessageError{tag: tag}}
+
+  defp close_or_describe_too_large(tag) do
+    {:error, %Supavisor.Errors.MessageTooLargeError{tag: tag, limit: @max_close_or_describe_len}}
+  end
 
   defp name_too_long,
     do: {:error, %Supavisor.Errors.NameTooLongError{limit: @name_limit}}

@@ -20,6 +20,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
     Errors.StartupMessageError,
     Errors.MaxPreparedStatementsError,
     Errors.MaxPreparedStatementsMemoryError,
+    Errors.MessageTooLargeError,
     Errors.NameTooLongError,
     Errors.PreparedStatementNotFoundError,
     Errors.SessionLeakError,
@@ -41,6 +42,7 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
           | {:error, SessionLeakError.t()}
           | {:error, SimpleQueryNotSupportedError.t()}
           | {:error, PreparedStatementNotFoundError.t()}
+          | {:error, MessageTooLargeError.t()}
           | {:error, NameTooLongError.t()}
           | {:error, MalformedMessageError.t()}
 
