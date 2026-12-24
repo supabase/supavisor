@@ -26,6 +26,8 @@ defmodule Supavisor.Protocol.PreparedStatements do
     Exceeding this limit returns an error to the client.
   - **Client memory usage limit**: Maximum memory allocated for storing prepared statements per
     client connection. Exceeding this limit returns an error to the client.
+  - **Name limit**: Maximum length of each portal and statement name. Exceeding this limit returns
+    an error to the client.
   - **Backend statement count limit**: Maximum number of prepared statements per backend connection.
     When exceeded, existing prepared statements are automatically closed to make room for new ones.
   """
@@ -44,6 +46,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
           | pkt()
 
   @backend_limit 200
+
+  # In bytes, for each name, without its null terminator.
+  @name_limit 1024
 
   @doc """
   Initializes a new prepared statement storage.
@@ -88,6 +93,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
           | {:error, Supavisor.Errors.MaxPreparedStatementsError.t()}
           | {:error, Supavisor.Errors.MaxPreparedStatementsMemoryError.t()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_parse_message(client_statements, len, payload) do
     case complete(?P, extract_name(payload)) do
       # Unnamed prepared statements are passed through unchanged
@@ -121,6 +127,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.PreparedStatementNotFoundError.t()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_bind_message(client_statements, len, payload) do
     case complete(?B, bind_names(payload)) do
       {:ok, _portal_name, "", _} ->
@@ -159,6 +166,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
   @spec handle_close_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_close_message(client_statements, len, payload) do
     case close_or_describe_name(?C, payload) do
       {:ok, ?S, name} ->
@@ -190,6 +198,7 @@ defmodule Supavisor.Protocol.PreparedStatements do
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.PreparedStatementNotFoundError.t()}
           | {:error, Supavisor.Errors.MalformedMessageError.t()}
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_describe_message(client_statements, len, payload) do
     case close_or_describe_name(?D, payload) do
       {:ok, type, name} when type == ?P or name == "" ->
@@ -226,9 +235,19 @@ defmodule Supavisor.Protocol.PreparedStatements do
   # sent with a length that doesn't match the content, and the backend would lose track of where
   # the next message starts.
   defp extract_name(binary) do
-    case :binary.split(binary, <<0>>) do
-      [name, rest] -> {:ok, name, rest}
-      [_name] -> :incomplete
+    # Only looks for the terminator where it can still be.
+    scope = {0, min(byte_size(binary), @name_limit + 1)}
+
+    case :binary.match(binary, <<0>>, scope: scope) do
+      {pos, 1} ->
+        {:ok, binary_part(binary, 0, pos),
+         binary_part(binary, pos + 1, byte_size(binary) - pos - 1)}
+
+      :nomatch when byte_size(binary) <= @name_limit ->
+        :incomplete
+
+      :nomatch ->
+        name_too_long()
     end
   end
 
@@ -237,6 +256,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
   defp complete(_tag, result), do: result
 
   defp malformed(tag), do: {:error, %Supavisor.Errors.MalformedMessageError{tag: tag}}
+
+  defp name_too_long,
+    do: {:error, %Supavisor.Errors.NameTooLongError{limit: @name_limit}}
 
   defp gen_server_side_name(binary) do
     hash =
