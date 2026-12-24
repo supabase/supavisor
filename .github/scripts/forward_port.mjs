@@ -4,7 +4,9 @@
 // No npm dependencies: git runs as a child process and the GitHub REST API
 // is called with fetch.
 //
-// A first-parent commit on SOURCE_BRANCH after BASELINE_SHA is ported unless:
+// The baseline is the tag forward-port/<SOURCE_BRANCH> (BASELINE_SHA until it exists); each run moves it past finished commits.
+//
+// A first-parent commit on SOURCE_BRANCH after the baseline is ported unless:
 //   - main already has it: a "(cherry picked from commit <sha>)" line names it,
 //     or the cherry-pick comes out empty;
 //   - its PR has the "No forward port" label;
@@ -62,6 +64,18 @@ export function isVersionBump(changedFiles) {
 /** True when a commit changes a GitHub Actions workflow file. */
 export function touchesWorkflows(changedFiles) {
   return changedFiles.some((file) => file.startsWith(".github/workflows/"));
+}
+
+const DONE = new Set(["already", "skipped", "bump"]);
+
+/** The last commit of the oldest run of commits that need no more work, or `current`. */
+export function nextBaseline(results, current) {
+  let baseline = current;
+  for (const r of results) {
+    if (!DONE.has(r.outcome)) break;
+    baseline = r.sha;
+  }
+  return baseline;
 }
 
 /** Commit subject without the " (#123)" suffix that squash merges add. */
@@ -179,10 +193,10 @@ function makeGitHub({ api, repo, token, dryRun }) {
 async function main() {
   const repo = required("GITHUB_REPOSITORY");
   const source = required("SOURCE_BRANCH");
-  const baseline = required("BASELINE_SHA");
   const target = process.env.TARGET_BRANCH || "main";
   const dryRun = process.env.DRY_RUN === "true";
   const portBranch = `forward-port/${source}`;
+  const baselineTag = `refs/tags/forward-port/${source}`;
   const github = makeGitHub({
     api: process.env.GITHUB_API_URL || "https://api.github.com",
     repo,
@@ -191,8 +205,15 @@ async function main() {
   });
 
   git(["fetch", "--quiet", "origin", target, source]);
+  const tagSha = git(["ls-remote", "origin", baselineTag]).split(/\s/)[0];
+  let baseline = required("BASELINE_SHA");
+  if (tagSha && gitSucceeds(["merge-base", "--is-ancestor", tagSha, `origin/${source}`])) {
+    baseline = tagSha;
+  } else if (tagSha) {
+    console.log(`::warning::${baselineTag} (${tagSha}) is not on ${source}; using BASELINE_SHA.`);
+  }
   if (!gitSucceeds(["merge-base", "--is-ancestor", baseline, `origin/${source}`])) {
-    throw new Error(`BASELINE_SHA ${baseline} is not on ${source}`);
+    throw new Error(`Baseline ${baseline} is not on ${source}`);
   }
 
   let remotePortSha = "";
@@ -281,6 +302,14 @@ async function main() {
   const body = renderBody({ source, target, results });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, body);
   else console.log(body);
+
+  const newBaseline = nextBaseline(results, baseline);
+  if (newBaseline !== baseline) {
+    const push = ["push", `--force-with-lease=${baselineTag}:${tagSha}`, "origin", `${newBaseline}:${baselineTag}`];
+    if (dryRun) console.log(`dry run, not run: git ${push.join(" ")}`);
+    else git(push);
+    console.log(`Baseline for ${source}: ${newBaseline.slice(0, 7)}`);
+  }
 
   const picked = results.filter((r) => r.outcome === "picked");
   if (picked.length === 0) {

@@ -8,6 +8,7 @@ import {
   hasApproval,
   isVersionBump,
   manualComment,
+  nextBaseline,
   portedShas,
   releasePr,
   renderBody,
@@ -16,6 +17,15 @@ import {
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
+
+test("nextBaseline stops before the first commit that still needs work", () => {
+  const r = (sha, outcome) => ({ sha, outcome });
+  assert.equal(nextBaseline([], "base"), "base");
+  assert.equal(nextBaseline([r("c1", "already"), r("c2", "skipped"), r("c3", "bump")], "base"), "c3");
+  assert.equal(nextBaseline([r("c1", "already"), r("c2", "picked"), r("c3", "already")], "base"), "c1");
+  assert.equal(nextBaseline([r("c1", "workflow"), r("c2", "already")], "base"), "base");
+  assert.equal(nextBaseline([r("c1", "bump"), r("c2", "conflict")], "base"), "c1");
+});
 
 test("portedShas finds -x lines, including inside a squash message", () => {
   const log = `fix: one\n\n(cherry picked from commit ${A})\n\n* fix: two\n\n  (cherry picked from commit ${B})\n`;
