@@ -23,12 +23,19 @@ defmodule Supavisor.Protocol.StartupOptions do
       iex> Supavisor.Protocol.StartupOptions.parse("--search_path=public")
       %{"search_path" => "public"}
 
+      iex> Supavisor.Protocol.StartupOptions.parse("search_path=public&jit=on")
+      %{"search_path" => "public", "jit" => "on"}
+
   """
   @spec parse(String.t()) :: map()
   def parse(str) do
-    str
-    |> tokenize()
-    |> parse_tokens(%{})
+    case str |> tokenize() |> parse_tokens(%{}) do
+      parsed when map_size(parsed) > 0 ->
+        parsed
+
+      _ ->
+        str |> URI.decode_query(%{}, :rfc3986) |> Map.filter(&valid_option?/1)
+    end
   end
 
   # Tokenize by whitespace, handling backslash escapes
@@ -219,7 +226,7 @@ defmodule Supavisor.Protocol.StartupOptions do
   @doc """
   Encodes a map of GUC settings into a PostgreSQL startup `options` string.
 
-  All `isspace()` characters and backslashes in values are backslash-escaped per `pg_split_opts`.
+  All `isspace()` characters and backslashes in names and values are backslash-escaped per `pg_split_opts`.
 
   ## Examples
 
@@ -234,10 +241,16 @@ defmodule Supavisor.Protocol.StartupOptions do
   def encode(opts) when opts == %{}, do: ""
 
   def encode(opts) do
-    Enum.map_join(opts, " ", fn {name, value} -> "--#{name}=#{escape_value(value)}" end)
+    opts
+    |> Enum.filter(&valid_option?/1)
+    |> Enum.map_join(" ", fn {name, value} -> "--#{escape(name)}=#{escape(value)}" end)
   end
 
-  defp escape_value(value) do
+  # NUL ends the startup parameter and "=" ends the name.
+  defp valid_option?({name, value}),
+    do: not String.contains?(name, ["=", <<0>>]) and not String.contains?(value, <<0>>)
+
+  defp escape(value) do
     :binary.replace(value, @escape_targets, <<"\\">>, [:global, {:insert_replaced, 1}])
   end
 end
