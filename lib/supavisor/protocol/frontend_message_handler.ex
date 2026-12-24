@@ -20,11 +20,13 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   the write that completes it, as a buffered message would be.
 
   A Close or Describe that would be buffered is rejected as soon as its length shows its
-  name is too long, and so is a Parse over `@max_buffered_parse_size`. A Query too large to be
-  checked is forwarded as it arrives.
+  name is too long. A Query too large to be checked is forwarded as it arrives.
 
-  With prepared statements and without the leak check, a Parse is buffered just until its name
-  arrives. An unnamed one is then forwarded as it arrives, since only a named one is stored.
+  A Parse is buffered just until its name arrives, and its query too if the leak check is on.
+  It's then buffered until complete only if it's named and prepared statements are on, or its
+  query is small enough to be checked. Otherwise it's forwarded as it arrives, like a Query too
+  large to be checked. A Parse that would be buffered is rejected if it's over
+  `@max_buffered_parse_size`.
 
   A Bind can carry megabytes of parameters, but prepared statements only need the names it
   starts with. So it is buffered just until those arrive. If it uses a named statement, what
@@ -88,19 +90,17 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   def handle_partial(%{translate?: false, leak_action: :ignore}, ?P, _len, _partial_payload),
     do: :stream
 
-  def handle_partial(%{translate?: true, leak_action: :ignore}, ?P, len, partial_payload) do
+  def handle_partial(%{translate?: translate?} = state, ?P, len, partial_payload) do
     case PreparedStatements.parse_name(partial_payload) do
       # Stored whole, to prepare it on other backends.
-      {:ok, name, _rest} when name != "" -> buffer_parse(len)
-      {:ok, _name, _rest} -> :stream
+      {:ok, name, _rest} when translate? and name != "" -> buffer_parse(len)
+      {:ok, _name, rest} -> check_parse_query(state, len, rest)
       :incomplete -> :more
+      # The leak check needs the whole message to find the query.
+      {:error, _} when not translate? -> buffer_parse(len)
       {:error, _} = error -> error
     end
   end
-
-  # TODO: With the leak check, rejects any Parse over the limit, even one whose query is too
-  # large to be checked. That one should be forwarded as it arrives instead.
-  def handle_partial(_state, ?P, len, _partial_payload), do: buffer_parse(len)
 
   def handle_partial(state, ?Q, len, _partial_payload) do
     # Without the length and the null terminator.
@@ -114,6 +114,16 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   end
 
   def handle_partial(_state, _tag, _len, _partial_payload), do: :stream
+
+  defp check_parse_query(%{leak_action: :ignore}, _len, _rest), do: :stream
+
+  defp check_parse_query(_state, len, rest) do
+    case MessageHandlerHelpers.check_query_start(rest) do
+      :ok -> buffer_parse(len)
+      :skip -> :stream
+      :incomplete -> :more
+    end
+  end
 
   defp buffer_parse(len) when len > @max_buffered_parse_size,
     do: {:error, %MessageTooLargeError{tag: ?P, limit: @max_buffered_parse_size}}

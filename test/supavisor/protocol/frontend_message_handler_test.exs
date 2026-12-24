@@ -897,6 +897,25 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(all_off(stream_state), unnamed)
     end
 
+    test "streams a Parse with a query too large to check, even over 1MB", %{
+      stream_state: stream_state
+    } do
+      query = String.duplicate("x", 1025)
+      bin = <<?P, 1_000_001::32, "s1", 0, query::binary>>
+      leak_checking = stream_state |> all_off() |> with_leak_action(:error)
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(leak_checking, bin)
+        end)
+
+      assert log =~ "query larger than the 1024 byte limit"
+
+      # Buffered until it's known whether the query can be checked.
+      assert {:ok, _, []} =
+               MessageStreamer.handle_packets(leak_checking, binary_part(bin, 0, 1032))
+    end
+
     # Otherwise the translated message would declare a length that doesn't match its content.
     test "rejects malformed prepared statement messages", %{stream_state: stream_state} do
       {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)

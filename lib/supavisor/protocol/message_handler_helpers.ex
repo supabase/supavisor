@@ -28,6 +28,28 @@ defmodule Supavisor.Protocol.MessageHandlerHelpers do
 
   def check_query_size(_query_size), do: :ok
 
+  @doc """
+  Like `check_query_size/1`, for the null-terminated query `binary` starts with, which may be
+  incomplete. Returns `:incomplete` if it can't tell yet.
+  """
+  @spec check_query_start(binary()) :: :ok | :skip | :incomplete
+  def check_query_start(binary) do
+    # Only looks for the terminator where it can still be.
+    scope = {0, min(byte_size(binary), @max_parsed_query_size + 1)}
+
+    case :binary.match(binary, <<0>>, scope: scope) do
+      {_pos, 1} ->
+        :ok
+
+      :nomatch when byte_size(binary) <= @max_parsed_query_size ->
+        :incomplete
+
+      :nomatch ->
+        warn_skipped("query larger than the #{@max_parsed_query_size} byte limit")
+        :skip
+    end
+  end
+
   @spec parse_query(binary()) :: {:ok, PgParser.parsed()} | :skip
   def parse_query(query) do
     with :ok <- check_query_size(byte_size(query)), do: do_parse_query(query)
