@@ -20,15 +20,18 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   in the write that completes it, as a held message would be.
 
   A Close or Describe that would be buffered is rejected as soon as its length shows its
-  name is too long.
+  name is too long, and so is a Parse over `@max_buffered_parse_size`.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
 
+  alias Supavisor.Errors.MessageTooLargeError
   alias Supavisor.Protocol.BackendConnection
   alias Supavisor.Protocol.ParseMessageHandler
   alias Supavisor.Protocol.PreparedStatements
   alias Supavisor.Protocol.SimpleQueryHandler
+
+  @max_buffered_parse_size 1_000_000
 
   @impl true
   def handled_message_types, do: [?P, ?B, ?C, ?D, ?E, ?Q, ?S, ?F, ?c, ?f]
@@ -62,12 +65,20 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
     with :ok <- PreparedStatements.check_close_or_describe_len(tag, len), do: :buffer
   end
 
+  def handle_partial(%{translate?: false, leak_action: :ignore}, ?P, _len), do: :stream
+
+  # TODO: Rejects any Parse over the limit, even one nothing needs whole, such as an unnamed
+  # one. Those should be forwarded as they arrive instead.
+  def handle_partial(_state, ?P, len) when len > @max_buffered_parse_size,
+    do: {:error, %MessageTooLargeError{tag: ?P, limit: @max_buffered_parse_size}}
+
+  def handle_partial(_state, ?P, _len), do: :buffer
+
   def handle_partial(state, tag, _len) do
     leak_check? = state.leak_action != :ignore
 
     reads_payload? =
       case tag do
-        ?P -> state.translate? or leak_check?
         ?Q -> leak_check? or state.check_simple_query_prepare?
         tag when tag in [?B, ?C, ?D] -> state.translate?
         _ -> false

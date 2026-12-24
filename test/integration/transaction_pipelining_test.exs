@@ -906,6 +906,7 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
           {msg(?C, <<?S, "stmt", 0, "junk">>), "08P01"},
           {msg(?D, <<?S, "stmt", 0, "junk">>), "08P01"},
           {msg(?B, <<0, "stmt">>), "08P01"},
+          {<<?P, 1_000_000_000::32, "stmt", 0>>, "54000"},
           {<<?C, 1_000_000_000::32>>, "54000"},
           {<<?D, 1_000_000_000::32>>, "54000"}
         ] do

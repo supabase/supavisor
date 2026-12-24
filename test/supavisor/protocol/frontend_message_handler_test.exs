@@ -804,6 +804,33 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       end
     end
 
+    test "rejects a Parse over 1MB before buffering it", %{stream_state: stream_state} do
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      leak_checking = stream_state |> all_off() |> with_leak_action(:log)
+
+      for {stream_state, start} <- [
+            {translating, <<"s1", 0>>},
+            {leak_checking, <<0, "select 1", 0>>}
+          ] do
+        assert {:error, %Supavisor.Errors.MessageTooLargeError{tag: ?P, limit: 1_000_000}} =
+                 error =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_001::32, start::binary>>
+                 )
+
+        assert_valid_error(error)
+
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_000::32, start::binary>>
+                 )
+      end
+    end
+
     # Otherwise the translated message would declare a length that doesn't match its content.
     test "rejects malformed prepared statement messages", %{stream_state: stream_state} do
       {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
