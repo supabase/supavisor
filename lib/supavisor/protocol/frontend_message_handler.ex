@@ -14,14 +14,19 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   backend through them (see `Supavisor.Protocol.BackendConnection`). Prepared statement
   packets are recorded as `{:ps, tag}`, since the DbHandler decides what is sent for them.
 
-  A message that arrives over several reads is held until complete only if an enabled
-  feature reads its payload: prepared statements for P, B, C and D, and the checks above
-  for P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded
-  in the write that completes it, as a held message would be.
+  A message that arrives over several reads is buffered until complete only if an enabled
+  feature reads its payload: prepared statements for P, C and D, and the checks above for
+  P and Q. Otherwise it is forwarded as it arrives, without being handled, and recorded in
+  the write that completes it, as a buffered message would be.
 
   A Close or Describe that would be buffered is rejected as soon as its length shows its
   name is too long, and so is a Parse over `@max_buffered_parse_size`. A Query too large to be
   checked is forwarded as it arrives.
+
+  A Bind can carry megabytes of parameters, but prepared statements only need the names it
+  starts with. So it is buffered just until those arrive. If it uses a named statement, what
+  arrived so far is handled as a prepared statement packet, recorded in that same write since
+  that's the one the DbHandler decides on, and the rest is forwarded as it arrives.
   """
 
   @behaviour Supavisor.Protocol.MessageHandler
@@ -63,20 +68,31 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
   # A message whose payload no enabled feature reads is forwarded as it arrives, so a large
   # one isn't held in memory whole.
   @impl true
-  def handle_partial(%{translate?: true}, tag, len) when tag in [?C, ?D] do
+  def handle_partial(%{translate?: true} = state, ?B, len, partial_payload) do
+    case PreparedStatements.bind_names(partial_payload) do
+      # The unnamed statement needs no translation.
+      {:ok, _portal_name, "", _rest} -> :stream
+      {:ok, _portal_name, _statement_name, _rest} -> stream_bind(state, len, partial_payload)
+      :incomplete -> :more
+      {:error, _} = error -> error
+    end
+  end
+
+  def handle_partial(%{translate?: true}, tag, len, _partial_payload) when tag in [?C, ?D] do
     with :ok <- PreparedStatements.check_close_or_describe_len(tag, len), do: :buffer
   end
 
-  def handle_partial(%{translate?: false, leak_action: :ignore}, ?P, _len), do: :stream
+  def handle_partial(%{translate?: false, leak_action: :ignore}, ?P, _len, _partial_payload),
+    do: :stream
 
   # TODO: Rejects any Parse over the limit, even one nothing needs whole, such as an unnamed
   # one. Those should be forwarded as they arrive instead.
-  def handle_partial(_state, ?P, len) when len > @max_buffered_parse_size,
+  def handle_partial(_state, ?P, len, _partial_payload) when len > @max_buffered_parse_size,
     do: {:error, %MessageTooLargeError{tag: ?P, limit: @max_buffered_parse_size}}
 
-  def handle_partial(_state, ?P, _len), do: :buffer
+  def handle_partial(_state, ?P, _len, _partial_payload), do: :buffer
 
-  def handle_partial(state, ?Q, len) do
+  def handle_partial(state, ?Q, len, _partial_payload) do
     # Without the length and the null terminator.
     query_size = len - 5
 
@@ -87,9 +103,17 @@ defmodule Supavisor.Protocol.FrontendMessageHandler do
     end
   end
 
-  def handle_partial(%{translate?: true}, ?B, _len), do: :buffer
+  def handle_partial(_state, _tag, _len, _partial_payload), do: :stream
 
-  def handle_partial(_state, _tag, _len), do: :stream
+  defp stream_bind(state, len, partial_payload) do
+    case PreparedStatements.handle_bind_message(state.prepared_statements, len, partial_payload) do
+      {:ok, new_ps_state, pkt} ->
+        {:stream, record(%{state | prepared_statements: new_ps_state}, {:ps, ?B}), pkt}
+
+      error ->
+        error
+    end
+  end
 
   # Recorded in the write that completes the message.
   @impl true

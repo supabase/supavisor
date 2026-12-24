@@ -124,7 +124,26 @@ defmodule Supavisor.Protocol.PreparedStatements do
   end
 
   @doc """
+  Extracts the portal and statement names from a Bind (B) payload, which may be incomplete.
+
+  Returns `:incomplete` if there may be more of them to come.
+  """
+  @spec bind_names(binary()) ::
+          {:ok, portal_name :: binary(), statement_name(), rest :: binary()}
+          | :incomplete
+          | {:error, Supavisor.Errors.NameTooLongError.t()}
+  def bind_names(payload) do
+    with {:ok, portal_name, after_portal} <- extract_name(payload),
+         {:ok, statement_name, rest} <- extract_name(after_portal) do
+      {:ok, portal_name, statement_name, rest}
+    end
+  end
+
+  @doc """
   Handles a Bind (B) message for prepared statements.
+
+  The payload may be incomplete, as long as it has both names. The Bind packet returned is then
+  missing the same bytes at the end. `len` is always the length of the whole message.
   """
   @spec handle_bind_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
@@ -153,13 +172,6 @@ defmodule Supavisor.Protocol.PreparedStatements do
 
       error ->
         error
-    end
-  end
-
-  defp bind_names(payload) do
-    with {:ok, portal_name, after_portal} <- extract_name(payload),
-         {:ok, statement_name, rest} <- extract_name(after_portal) do
-      {:ok, portal_name, statement_name, rest}
     end
   end
 

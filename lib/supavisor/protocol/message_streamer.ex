@@ -30,7 +30,7 @@ defmodule Supavisor.Protocol.MessageStreamer do
             pending_msg: {remaining_len :: pos_integer(), iodata()} | nil,
             pkts: [binary() | tuple()],
             in_flight_pkt: {tag :: binary(), remaining_len :: non_neg_integer()} | nil,
-            # Whether the message in flight is one handle_partial/3 chose to stream, so
+            # Whether handle_partial/4 returned :stream for the message in flight, so
             # handle_streamed/2 is due when it completes.
             handle_streamed?: boolean()
           )
@@ -168,26 +168,31 @@ defmodule Supavisor.Protocol.MessageStreamer do
         {:error, %MalformedMessageError{tag: tag}}
 
       # Incomplete message with known len
-      <<tag, len::32, _rest::binary>> = bin ->
+      <<tag, len::32, partial_payload::binary>> = bin ->
         handler_module = stream_state(acc, :handler_module)
+        handler_state = stream_state(acc, :handler_state)
         handled? = tag in handler_module.handled_message_types()
 
         partial =
           if handled?,
-            do: handler_module.handle_partial(stream_state(acc, :handler_state), tag, len),
+            do: handler_module.handle_partial(handler_state, tag, len, partial_payload),
             else: :stream
+
+        remaining_len = len + 1 - byte_size(bin)
 
         case partial do
           :buffer ->
-            {:ok, stream_state(acc, pending_msg: {len + 1 - byte_size(bin), bin})}
+            {:ok, stream_state(acc, pending_msg: {remaining_len, bin})}
+
+          # Small, so copied rather than keeping the whole read it is part of alive.
+          :more ->
+            {:ok, stream_state(acc, pending_bin: :binary.copy(bin))}
 
           :stream ->
-            {:ok,
-             stream_state(acc,
-               pkts: [bin | stream_state(acc, :pkts)],
-               in_flight_pkt: {tag, len + 1 - byte_size(bin)},
-               handle_streamed?: handled?
-             )}
+            {:ok, stream_in_flight(acc, tag, remaining_len, bin, handler_state, handled?)}
+
+          {:stream, new_handler_state, pkt} ->
+            {:ok, stream_in_flight(acc, tag, remaining_len, pkt, new_handler_state, false)}
 
           {:error, _reason} = error ->
             error
@@ -197,6 +202,15 @@ defmodule Supavisor.Protocol.MessageStreamer do
       bin ->
         {:ok, stream_state(acc, pending_bin: bin)}
     end
+  end
+
+  defp stream_in_flight(acc, tag, remaining_len, pkt, handler_state, handle_streamed?) do
+    stream_state(acc,
+      pkts: [pkt | stream_state(acc, :pkts)],
+      handler_state: handler_state,
+      in_flight_pkt: {tag, remaining_len},
+      handle_streamed?: handle_streamed?
+    )
   end
 
   # `binary` starts with the message.

@@ -725,12 +725,70 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       assert forwarded(stream_state, second) == [?f]
     end
 
-    test "buffers a Bind when prepared statements are enabled", %{stream_state: stream_state} do
-      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
-      {first, second, _forwarded} = split_send(stream_state, @bind, 8)
+    test "streams a named Bind once its names arrive, wherever it is split", %{
+      stream_state: stream_state
+    } do
+      {:ok, stream_state, [{:parse_pkt, name, parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @named_parse)
 
-      assert first == []
-      assert [{:bind_pkt, _name, _bind, _parse}] = second
+      {:ok, _, [{:bind_pkt, ^name, whole_bind, ^parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @bind)
+
+      # Tag, length, portal name and statement name.
+      names_end = 5 + 1 + 3
+
+      for at <- 1..(byte_size(@bind) - 1) do
+        {first, second, forwarded} = split_send(stream_state, @bind, at)
+
+        if at < names_end do
+          assert first == []
+          assert [{:bind_pkt, ^name, ^whole_bind, ^parse_pkt}] = second
+        else
+          assert [{:bind_pkt, ^name, bind_start, ^parse_pkt}] = first
+          assert second == [binary_part(@bind, at, byte_size(@bind) - at)]
+          assert bind_start <> hd(second) == whole_bind
+        end
+
+        assert forwarded == [{:ps, ?P}, {:ps, ?B}]
+
+        # Recorded in the write that has the packet, since the DbHandler matches them.
+        in_first = if first == [], do: [{:ps, ?P}], else: [{:ps, ?P}, {:ps, ?B}]
+        assert forwarded(stream_state, binary_part(@bind, 0, at)) == in_first
+      end
+    end
+
+    test "rejects a named Bind whose length would wrap once translated", %{
+      stream_state: stream_state
+    } do
+      {:ok, stream_state, _} =
+        MessageStreamer.handle_packets(
+          stream_state,
+          message(?P, <<"s1", 0, "select 1", 0, 0::16>>)
+        )
+
+      assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ?B}} =
+               MessageStreamer.handle_packets(
+                 stream_state,
+                 <<?B, 0xFFFFFFF0::32, 0, "s1", 0, 0::16>>
+               )
+    end
+
+    test "streams an unnamed Bind verbatim", %{stream_state: stream_state} do
+      bin = <<?B, 22::32, 0, 0, 0::16, 1::16, 6::32, "abcdef", 0::16>>
+
+      assert {[], [^bin], [?B]} = split_send(stream_state, bin, 6)
+
+      {first, second, forwarded} = split_send(stream_state, bin, 10)
+      assert first == [binary_part(bin, 0, 10)]
+      assert IO.iodata_to_binary([first, second]) == bin
+      assert forwarded == [?B]
+    end
+
+    test "rejects a Bind for an unknown statement once its names arrive", %{
+      stream_state: stream_state
+    } do
+      assert {:error, %Supavisor.Errors.PreparedStatementNotFoundError{name: "s1"}} =
+               MessageStreamer.handle_packets(stream_state, binary_part(@bind, 0, 12))
     end
 
     # Sizes don't include the null terminator.
@@ -740,10 +798,11 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       name_too_long = %Supavisor.Errors.NameTooLongError{limit: 1024}
       too_large = &%Supavisor.Errors.MessageTooLargeError{tag: &1, limit: 1030}
 
-      # A Close or Describe is rejected once its length is known, the others once whole.
+      # A Bind is rejected once the name arrives, a Close or Describe once its length is known,
+      # and a Parse once whole.
       for {bin, known_at, expected} <- [
-            {message(?B, <<0, name.(1025)::binary, 0::48>>), nil, name_too_long},
-            {message(?B, <<name.(1025)::binary, 0, 0::48>>), nil, name_too_long},
+            {message(?B, <<0, name.(1025)::binary, 0::48>>), 5 + 1 + 1025, name_too_long},
+            {message(?B, <<name.(1025)::binary, 0, 0::48>>), 5 + 1025, name_too_long},
             {parse.(1025), nil, name_too_long},
             {message(?C, <<?S, name.(1025)::binary>>), 5, too_large.(?C)},
             {message(?D, <<?P, name.(1025)::binary>>), 5, too_large.(?D)}
