@@ -249,6 +249,7 @@ defmodule Supavisor.DbHandler do
       tenant: config.tenant,
       tenant_feature_flags: config.tenant_feature_flags,
       server_reset_query: Map.get(config, :server_reset_query),
+      idle_in_transaction_timeout: Map.get(config, :idle_in_transaction_timeout, 0),
       log_connections: config.log_connections,
       db_state: nil,
       parameter_status: %{},
@@ -499,7 +500,8 @@ defmodule Supavisor.DbHandler do
     if not BackendConnection.synced?(data.backend) and BackendConnection.synced?(backend),
       do: ClientHandler.backend_synced(data.caller, write_seq)
 
-    {:keep_state, %{data | backend: backend, write_seq: write_seq}}
+    {:keep_state, %{data | backend: backend, write_seq: write_seq},
+     idle_in_transaction_timeout_action(data, backend)}
   end
 
   # Messages from the ClientHandler arrive in order, so a matching write_seq means nothing
@@ -529,6 +531,7 @@ defmodule Supavisor.DbHandler do
     Logger.debug("DbHandler: Got messages: #{Debug.packet_to_string(bin, :backend)}")
 
     {backend, to_send, synced?} = BackendConnection.recv(data.backend, bin)
+    timer = idle_in_transaction_timeout_action(data, backend)
     data = %{data | backend: backend}
 
     # Reported before the write, so it's in the ClientHandler's mailbox before the client
@@ -549,11 +552,23 @@ defmodule Supavisor.DbHandler do
       :ok ->
         if synced? and data.mode == :session do
           {_, stats} = Telem.network_usage(:db, data.sock, data.id, data.stats)
-          {:keep_state, %{data | stats: stats}}
+          {:keep_state, %{data | stats: stats}, timer}
         else
-          {:keep_state, data}
+          {:keep_state, data, timer}
         end
     end
+  end
+
+  def handle_event(:state_timeout, :idle_in_transaction, :busy, data) do
+    Logger.warning(
+      "DbHandler: Terminate an idle-in-transaction connection by " <>
+        "#{data.idle_in_transaction_timeout} timeout"
+    )
+
+    encode_and_forward_error(Server.idle_in_transaction_timeout(), data)
+    HandlerHelpers.sock_send(data.sock, Server.terminate_message())
+    HandlerHelpers.sock_close(data.sock)
+    {:stop, :normal}
   end
 
   def handle_event(:info, {proto, _, bin}, :waiting_cleanup, %{caller: caller} = data)
@@ -839,6 +854,19 @@ defmodule Supavisor.DbHandler do
   def format_status(status) do
     Map.put(status, :queue, [])
   end
+
+  # Armed when the backend goes idle in a transaction, cancelled once the client sends more.
+  defp idle_in_transaction_timeout_action(%{idle_in_transaction_timeout: timeout} = data, backend)
+       when timeout > 0 do
+    case {BackendConnection.idle_in_transaction?(data.backend),
+          BackendConnection.idle_in_transaction?(backend)} do
+      {false, true} -> [{:state_timeout, timeout, :idle_in_transaction}]
+      {true, false} -> [{:state_timeout, :cancel}]
+      _unchanged -> []
+    end
+  end
+
+  defp idle_in_transaction_timeout_action(_data, _backend), do: []
 
   @spec encode_and_forward_error(map(), map()) :: :ok | :noop
   defp encode_and_forward_error(message, data) do
