@@ -84,14 +84,17 @@ defmodule Supavisor.Protocol.PreparedStatements do
   Handles a Parse (P) message for prepared statements.
   """
   @spec handle_parse_message(Storage.t(), non_neg_integer(), binary()) ::
-          {:ok, Storage.t(), pkt() | handled_pkt()} | {:error, atom()} | {:error, atom(), term()}
+          {:ok, Storage.t(), pkt() | handled_pkt()}
+          | {:error, Supavisor.Errors.MaxPreparedStatementsError.t()}
+          | {:error, Supavisor.Errors.MaxPreparedStatementsMemoryError.t()}
+          | {:error, Supavisor.Errors.MalformedMessageError.t()}
   def handle_parse_message(client_statements, len, payload) do
-    case extract_null_terminated_string(payload) do
+    case complete(?P, extract_name(payload)) do
       # Unnamed prepared statements are passed through unchanged
-      {"", _} ->
+      {:ok, "", _} ->
         {:ok, client_statements, <<?P, len::32, payload::binary>>}
 
-      {client_side_name, remaining} ->
+      {:ok, client_side_name, remaining} ->
         server_side_name = gen_server_side_name(payload)
         new_len = len + (byte_size(server_side_name) - byte_size(client_side_name))
         new_bin = <<?P, new_len::32, server_side_name::binary, 0, remaining::binary>>
@@ -105,6 +108,9 @@ defmodule Supavisor.Protocol.PreparedStatements do
                Storage.put(client_statements, client_side_name, prepared_statement) do
           {:ok, new_client_statements, {:parse_pkt, server_side_name, new_bin}}
         end
+
+      error ->
+        error
     end
   end
 
@@ -114,14 +120,13 @@ defmodule Supavisor.Protocol.PreparedStatements do
   @spec handle_bind_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.PreparedStatementNotFoundError.t()}
+          | {:error, Supavisor.Errors.MalformedMessageError.t()}
   def handle_bind_message(client_statements, len, payload) do
-    {portal_name, after_portal} = extract_null_terminated_string(payload)
-
-    case extract_null_terminated_string(after_portal) do
-      {"", _} ->
+    case complete(?B, bind_names(payload)) do
+      {:ok, _portal_name, "", _} ->
         {:ok, client_statements, <<?B, len::32, payload::binary>>}
 
-      {client_side_name, packet_after_client_name} ->
+      {:ok, portal_name, client_side_name, packet_after_client_name} ->
         case Storage.get(client_statements, client_side_name) do
           %PreparedStatement{name: server_side_name, parse_pkt: parse_pkt} ->
             new_len = len + (byte_size(server_side_name) - byte_size(client_side_name))
@@ -135,6 +140,16 @@ defmodule Supavisor.Protocol.PreparedStatements do
           nil ->
             {:error, %Supavisor.Errors.PreparedStatementNotFoundError{name: client_side_name}}
         end
+
+      error ->
+        error
+    end
+  end
+
+  defp bind_names(payload) do
+    with {:ok, portal_name, after_portal} <- extract_name(payload),
+         {:ok, statement_name, rest} <- extract_name(after_portal) do
+      {:ok, portal_name, statement_name, rest}
     end
   end
 
@@ -143,12 +158,10 @@ defmodule Supavisor.Protocol.PreparedStatements do
   """
   @spec handle_close_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
+          | {:error, Supavisor.Errors.MalformedMessageError.t()}
   def handle_close_message(client_statements, len, payload) do
-    <<type, rest::binary>> = payload
-    {name, _} = extract_null_terminated_string(rest)
-
-    case type do
-      ?S ->
+    case close_or_describe_name(?C, payload) do
+      {:ok, ?S, name} ->
         # Close statement - apply prepared statement name translation
         {prepared_statement, new_client_statements} = Storage.pop(client_statements, name)
 
@@ -162,8 +175,11 @@ defmodule Supavisor.Protocol.PreparedStatements do
         new_bin = <<?C, new_len::32, ?S, server_side_name::binary, 0>>
         {:ok, new_client_statements, {:close_pkt, server_side_name, new_bin}}
 
-      _ ->
+      {:ok, ?P, _name} ->
         {:ok, client_statements, <<?C, len::32, payload::binary>>}
+
+      error ->
+        error
     end
   end
 
@@ -173,18 +189,13 @@ defmodule Supavisor.Protocol.PreparedStatements do
   @spec handle_describe_message(Storage.t(), non_neg_integer(), binary()) ::
           {:ok, Storage.t(), pkt() | handled_pkt()}
           | {:error, Supavisor.Errors.PreparedStatementNotFoundError.t()}
+          | {:error, Supavisor.Errors.MalformedMessageError.t()}
   def handle_describe_message(client_statements, len, payload) do
-    <<type, rest::binary>> = payload
-    {name, _} = extract_null_terminated_string(rest)
-
-    case {type, name} do
-      {?P, _} ->
+    case close_or_describe_name(?D, payload) do
+      {:ok, type, name} when type == ?P or name == "" ->
         {:ok, client_statements, <<?D, len::32, payload::binary>>}
 
-      {_, ""} ->
-        {:ok, client_statements, <<?D, len::32, payload::binary>>}
-
-      {?S, _} ->
+      {:ok, ?S, name} ->
         case Storage.get(client_statements, name) do
           %PreparedStatement{name: server_name, parse_pkt: parse_pkt} ->
             new_len = len + (byte_size(server_name) - byte_size(name))
@@ -194,15 +205,38 @@ defmodule Supavisor.Protocol.PreparedStatements do
           nil ->
             {:error, %Supavisor.Errors.PreparedStatementNotFoundError{name: name}}
         end
+
+      error ->
+        error
     end
   end
 
-  defp extract_null_terminated_string(binary) do
-    case :binary.split(binary, <<0>>) do
-      [string, rest] -> {string, rest}
-      [string] -> {string, <<>>}
+  # A Close or Describe payload is a type byte and a name, with nothing after it.
+  defp close_or_describe_name(tag, <<type, rest::binary>>) when type in [?S, ?P] do
+    case complete(tag, extract_name(rest)) do
+      {:ok, name, <<>>} -> {:ok, type, name}
+      {:ok, _name, _trailing} -> malformed(tag)
+      error -> error
     end
   end
+
+  defp close_or_describe_name(tag, _payload), do: malformed(tag)
+
+  # Translated messages are rebuilt from their names, so a name that isn't as expected would be
+  # sent with a length that doesn't match the content, and the backend would lose track of where
+  # the next message starts.
+  defp extract_name(binary) do
+    case :binary.split(binary, <<0>>) do
+      [name, rest] -> {:ok, name, rest}
+      [_name] -> :incomplete
+    end
+  end
+
+  # In a whole message, a name that could still be incomplete has no terminator.
+  defp complete(tag, :incomplete), do: malformed(tag)
+  defp complete(_tag, result), do: result
+
+  defp malformed(tag), do: {:error, %Supavisor.Errors.MalformedMessageError{tag: tag}}
 
   defp gen_server_side_name(binary) do
     hash =

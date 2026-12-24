@@ -900,7 +900,13 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
 
   @tag named_prepared_statements: true
   test "rejects malformed messages", %{tenant: tenant} do
-    for bin <- [<<?P, 0::32>>, <<?S, 3::32>>] do
+    for bin <- [
+          <<?P, 0::32>>,
+          <<?S, 3::32>>,
+          msg(?C, <<?S, "stmt", 0, "junk">>),
+          msg(?D, <<?S, "stmt", 0, "junk">>),
+          msg(?B, <<0, "stmt">>)
+        ] do
       sock = connect(tenant)
       :ok = :gen_tcp.send(sock, bin)
       assert error_codes(recv_until(sock, &(error_codes(&1) != []))) == ["08P01"]

@@ -129,13 +129,11 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     MessageStreamer.update_state(stream_state, &%{&1 | check_simple_query_prepare?: true})
   end
 
-  defp simple_query(query) do
-    <<?Q, byte_size(query) + 5::32, query::binary, 0>>
-  end
+  defp message(tag, payload), do: <<tag, byte_size(payload) + 4::32, payload::binary>>
 
-  defp parse_message(query) do
-    <<?P, byte_size(query) + 8::32, 0, query::binary, 0, 0::16>>
-  end
+  defp simple_query(query), do: message(?Q, <<query::binary, 0>>)
+
+  defp parse_message(query), do: message(?P, <<0, query::binary, 0, 0::16>>)
 
   defp padded_query(query, size) do
     query <> String.duplicate("x", size - byte_size(query))
@@ -762,6 +760,24 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
 
       for bin <- [@named_parse, simple_query("SELECT 1")] do
         assert {[], [^bin], _} = split_send(stream_state, bin, 8)
+      end
+    end
+
+    # Otherwise the translated message would declare a length that doesn't match its content.
+    test "rejects malformed prepared statement messages", %{stream_state: stream_state} do
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
+
+      for {tag, payloads} <- [
+            {?P, ["", "s1"]},
+            {?B, ["", "s1", <<0, "s1">>]},
+            {?C, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]},
+            {?D, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]}
+          ],
+          payload <- payloads do
+        assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ^tag}} =
+                 error = MessageStreamer.handle_packets(stream_state, message(tag, payload))
+
+        assert_valid_error(error)
       end
     end
 

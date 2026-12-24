@@ -42,6 +42,5 @@ defmodule Supavisor.Protocol.MessageHandler do
               payload :: binary()
             ) ::
               {:ok, new_handler_state :: any(), output_packet :: iodata() | tuple()}
-              | {:error, reason :: atom()}
-              | {:error, reason :: atom(), details :: term()}
+              | {:error, Exception.t()}
 end
