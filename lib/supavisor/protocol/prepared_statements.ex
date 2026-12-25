@@ -206,6 +206,10 @@ defmodule Supavisor.Protocol.PreparedStatements do
           | {:error, Supavisor.Errors.NameTooLongError.t()}
   def handle_close_message(client_statements, len, payload) do
     case close_or_describe_name(?C, payload) do
+      # A portal or the unnamed statement needs no translation.
+      {:ok, type, name} when type == ?P or name == "" ->
+        {:ok, client_statements, <<?C, len::32, payload::binary>>}
+
       {:ok, ?S, name} ->
         # Close statement - apply prepared statement name translation
         {prepared_statement, new_client_statements} = Storage.pop(client_statements, name)
@@ -219,9 +223,6 @@ defmodule Supavisor.Protocol.PreparedStatements do
         new_len = len + (byte_size(server_side_name) - byte_size(name))
         new_bin = <<?C, new_len::32, ?S, server_side_name::binary, 0>>
         {:ok, new_client_statements, {:close_pkt, server_side_name, new_bin}}
-
-      {:ok, ?P, _name} ->
-        {:ok, client_statements, <<?C, len::32, payload::binary>>}
 
       error ->
         error

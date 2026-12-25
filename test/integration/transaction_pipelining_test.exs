@@ -538,6 +538,25 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
         assert_released(tenant)
       end
 
+      test "closes the unnamed statement on the backend", %{tenant: tenant} do
+        sock = connect(tenant)
+
+        :ok =
+          :gen_tcp.send(sock, [
+            parse("", "SELECT 1"),
+            close(?S, ""),
+            bind("", "", []),
+            execute(""),
+            @sync
+          ])
+
+        pkts = recv_rfqs(sock, 1)
+        assert tags(pkts) == [?1, ?3, ?E, ?Z]
+        assert error_codes(pkts) == ["26000"]
+        refute_more(sock)
+        assert_released(tenant)
+      end
+
       test "closes and re-parses a named statement within one write", %{tenant: tenant} do
         sock = connect(tenant)
         name = "pipelining_stmt_#{System.unique_integer([:positive])}"

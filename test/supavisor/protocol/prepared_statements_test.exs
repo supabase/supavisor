@@ -49,6 +49,17 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert <<?C, _len::32, ?S, "server_stmt", 0>> = result_bin
     end
 
+    test "handle_close_message passes a Close of the unnamed statement or a portal through", %{
+      client_statements: client_statements
+    } do
+      for payload <- [<<?S, 0>>, <<?P, 0>>, <<?P, "portal", 0>>] do
+        len = byte_size(payload) + 4
+
+        assert {:ok, ^client_statements, <<?C, ^len::32, ^payload::binary>>} =
+                 PreparedStatements.handle_close_message(client_statements, len, payload)
+      end
+    end
+
     test "handle_parse_message generates new server-side name", %{
       client_statements: client_statements
     } do
