@@ -89,6 +89,25 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert prepared_statement.parse_pkt == result_bin
     end
 
+    test "handle_parse_message stores a name that doesn't keep the read it came in alive", %{
+      client_statements: client_statements
+    } do
+      # Up to 64 bytes, the VM copies a slice by itself.
+      name = String.duplicate("a", 65)
+      payload = <<name::binary, 0, "select 1", 0, 0, 0>>
+      payload_size = byte_size(payload)
+
+      # Other messages in the same read
+      read = <<payload::binary, 0::size(100_000)-unit(8)>>
+      <<payload::binary-size(^payload_size), _rest::binary>> = read
+
+      {:ok, {_size, statements}, _result} =
+        PreparedStatements.handle_parse_message(client_statements, payload_size + 4, payload)
+
+      assert [^name = stored_name] = Map.keys(statements)
+      assert :binary.referenced_byte_size(stored_name) == byte_size(name)
+    end
+
     test "bind message updates statement name" do
       parse_pkt =
         <<?P, 27::32, "server_stmt", 0, "select 1", 0, 0, 0>>

@@ -113,8 +113,15 @@ defmodule Supavisor.Protocol.PreparedStatements do
           parse_pkt: new_bin
         }
 
+        # We must explicitly copy the stmt name, otherwise, it could be kept as a
+        # sub-binary of the parent read (keeping the larger binary alive due to the
+        # reference).
         with {:ok, new_client_statements} <-
-               Storage.put(client_statements, client_side_name, prepared_statement) do
+               Storage.put(
+                 client_statements,
+                 :binary.copy(client_side_name),
+                 prepared_statement
+               ) do
           {:ok, new_client_statements, {:parse_pkt, server_side_name, new_bin}}
         end
 
