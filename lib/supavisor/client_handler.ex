@@ -944,6 +944,10 @@ defmodule Supavisor.ClientHandler do
     end
   end
 
+  # Match on the auth context since JIT also returns its token as `PasswordSecrets`.
+  # Context ensures a cached JIT token is not accepted as a regular password when sent
+  # in a connection without `jit=true`. Ensuring the JIT API (revocation) check is
+  # always executed.
   defp cache_validated_password(
          %{tenant: tenant, auth_context: %AuthMethods.Password.Context{}},
          %Supavisor.Secrets.PasswordSecrets{} = secrets
