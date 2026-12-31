@@ -944,7 +944,14 @@ defmodule Supavisor.ClientHandler do
     end
   end
 
-  defp cache_validated_password(%{tenant: tenant}, %Supavisor.Secrets.PasswordSecrets{} = secrets) do
+  # Match on the auth context since JIT also returns its token as `PasswordSecrets`.
+  # Context ensures a cached JIT token is not accepted as a regular password when sent
+  # in a connection without `jit=true`. Ensuring the JIT API (revocation) check is
+  # always executed.
+  defp cache_validated_password(
+         %{tenant: tenant, auth_context: %AuthMethods.Password.Context{}},
+         %Supavisor.Secrets.PasswordSecrets{} = secrets
+       ) do
     case Supavisor.ClientAuthentication.get_validation_secrets(tenant, secrets.user) do
       {:ok, %{password_secrets: nil} = validation} ->
         updated = %{validation | password_secrets: secrets}

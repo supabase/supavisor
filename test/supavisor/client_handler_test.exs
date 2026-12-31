@@ -473,6 +473,148 @@ defmodule Supavisor.ClientHandlerTest do
     end
   end
 
+  describe "password caching after authentication" do
+    alias Supavisor.ClientAuthentication
+    alias Supavisor.ClientAuthentication.{RefreshLimiter, ValidationSecrets}
+    alias Supavisor.ClientHandler.{AuthMethods, Data}
+    alias Supavisor.Errors.WrongPasswordError
+    alias Supavisor.Secrets.PasswordSecrets
+    alias Supavisor.Tenants.{Tenant, User}
+
+    # Stands in for the tenant's JIT API, granting the requested role to any token.
+    defmodule JitApiStub do
+      @behaviour Plug
+      import Plug.Conn
+
+      def init(opts), do: opts
+
+      def call(conn, _opts) do
+        {:ok, body, conn} = read_body(conn)
+        %{"role" => role} = Jason.decode!(body)
+
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(200, Jason.encode!(%{"user_role" => %{"role" => role}}))
+      end
+    end
+
+    @db_user "postgres"
+    @db_password "database-password"
+    @token "sbp_0000000000000000000000000000000000000000"
+
+    setup do
+      ref = :"jit_api_stub_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Plug.Cowboy, scheme: :http, plug: JitApiStub, options: [port: 0, ref: ref]}
+      )
+
+      tenant_id = "password_caching_tenant_#{System.unique_integer([:positive])}"
+
+      id =
+        Supavisor.id(
+          type: :single,
+          tenant: tenant_id,
+          user: @db_user,
+          mode: :transaction,
+          db: "postgres",
+          search_path: nil,
+          upstream_tls: true
+        )
+
+      # As fetched through auth_query: SASL secrets only, no cleartext password.
+      %ValidationSecrets{sasl_secrets: sasl_secrets} =
+        ValidationSecrets.from_password_secrets(%PasswordSecrets{
+          user: @db_user,
+          password: @db_password
+        })
+
+      ClientAuthentication.put_validation_secrets(
+        tenant_id,
+        @db_user,
+        ValidationSecrets.from_sasl_secrets(sasl_secrets)
+      )
+
+      on_exit(fn -> ClientAuthentication.invalidate_local(tenant_id, @db_user) end)
+
+      # Use up the refresh budget, so wrong passwords don't trigger an auth_query.
+      for _ <- 1..3, do: RefreshLimiter.check(id)
+
+      info = %{
+        tenant: %Tenant{
+          external_id: tenant_id,
+          require_user: false,
+          use_jit: true,
+          jit_api_url: "http://127.0.0.1:#{:ranch.get_port(ref)}/jit"
+        },
+        user: %User{db_user: "manager", db_password: "manager", is_manager: true}
+      }
+
+      {client, server} = sockpair()
+
+      data = %Data{
+        id: id,
+        tenant: tenant_id,
+        user: @db_user,
+        sock: {:gen_tcp, server},
+        peer_ip: "127.0.0.1",
+        local: false,
+        # Skips the pool's upstream secrets, as no pool is running
+        mode: :proxy,
+        log_connections: false,
+        connection_start: System.monotonic_time(),
+        connection_params: %Supavisor.ConnectionParameters{
+          host: ~c"127.0.0.1",
+          port: 5432,
+          ip_version: :inet,
+          database: "postgres"
+        }
+      }
+
+      %{
+        client: client,
+        data: data,
+        tenant_id: tenant_id,
+        jit_context: AuthMethods.Jit.new_context(info, id, "127.0.0.1"),
+        password_context: AuthMethods.Password.new_context(info, id)
+      }
+    end
+
+    test "a JIT token isn't cached, so it can't be used as a regular password", ctx do
+      assert {:next_state, :connecting, _data, _actions} =
+               authenticate(%{ctx.data | auth_context: ctx.jit_context}, @token)
+
+      assert {:ok, %ValidationSecrets{password_secrets: nil}} =
+               ClientAuthentication.get_validation_secrets(ctx.tenant_id, @db_user)
+
+      assert {:error, %WrongPasswordError{}} =
+               AuthMethods.Password.handle_password(
+                 ctx.password_context,
+                 password_message(@token)
+               )
+    end
+
+    test "a password checked against the validation secrets is cached", ctx do
+      assert {:next_state, :connecting, _data, _actions} =
+               authenticate(%{ctx.data | auth_context: ctx.password_context}, @db_password)
+
+      assert {:ok, %ValidationSecrets{password_secrets: %PasswordSecrets{password: @db_password}}} =
+               ClientAuthentication.get_validation_secrets(ctx.tenant_id, @db_user)
+    end
+
+    defp authenticate(data, password) do
+      @subject.handle_event(
+        :info,
+        {:tcp, elem(data.sock, 1), password_message(password)},
+        :auth_password_wait,
+        data
+      )
+    end
+
+    defp password_message(password),
+      do: <<?p, byte_size(password) + 5::32, password::binary, 0>>
+  end
+
   # Stands in for a DbHandler, answering one release with `reply` and reporting it.
   defp fake_db_handler(reply) do
     test = self()
