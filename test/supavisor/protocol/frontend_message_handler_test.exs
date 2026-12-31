@@ -129,13 +129,11 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
     MessageStreamer.update_state(stream_state, &%{&1 | check_simple_query_prepare?: true})
   end
 
-  defp simple_query(query) do
-    <<?Q, byte_size(query) + 5::32, query::binary, 0>>
-  end
+  defp message(tag, payload), do: <<tag, byte_size(payload) + 4::32, payload::binary>>
 
-  defp parse_message(query) do
-    <<?P, byte_size(query) + 8::32, 0, query::binary, 0, 0::16>>
-  end
+  defp simple_query(query), do: message(?Q, <<query::binary, 0>>)
+
+  defp parse_message(query), do: message(?P, <<0, query::binary, 0, 0::16>>)
 
   defp padded_query(query, size) do
     query <> String.duplicate("x", size - byte_size(query))
@@ -727,12 +725,109 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
       assert forwarded(stream_state, second) == [?f]
     end
 
-    test "buffers a Bind when prepared statements are enabled", %{stream_state: stream_state} do
-      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
-      {first, second, _forwarded} = split_send(stream_state, @bind, 8)
+    test "streams a named Bind once its names arrive, wherever it is split", %{
+      stream_state: stream_state
+    } do
+      {:ok, stream_state, [{:parse_pkt, name, parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @named_parse)
 
-      assert first == []
-      assert [{:bind_pkt, _name, _bind, _parse}] = second
+      {:ok, _, [{:bind_pkt, ^name, whole_bind, ^parse_pkt}]} =
+        MessageStreamer.handle_packets(stream_state, @bind)
+
+      # Tag, length, portal name and statement name.
+      names_end = 5 + 1 + 3
+
+      for at <- 1..(byte_size(@bind) - 1) do
+        {first, second, forwarded} = split_send(stream_state, @bind, at)
+
+        if at < names_end do
+          assert first == []
+          assert [{:bind_pkt, ^name, ^whole_bind, ^parse_pkt}] = second
+        else
+          assert [{:bind_pkt, ^name, bind_start, ^parse_pkt}] = first
+          assert second == [binary_part(@bind, at, byte_size(@bind) - at)]
+          assert bind_start <> hd(second) == whole_bind
+        end
+
+        assert forwarded == [{:ps, ?P}, {:ps, ?B}]
+
+        # Recorded in the write that has the packet, since the DbHandler matches them.
+        in_first = if first == [], do: [{:ps, ?P}], else: [{:ps, ?P}, {:ps, ?B}]
+        assert forwarded(stream_state, binary_part(@bind, 0, at)) == in_first
+      end
+    end
+
+    test "rejects a named Bind whose length would wrap once translated", %{
+      stream_state: stream_state
+    } do
+      {:ok, stream_state, _} =
+        MessageStreamer.handle_packets(
+          stream_state,
+          message(?P, <<"s1", 0, "select 1", 0, 0::16>>)
+        )
+
+      assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ?B}} =
+               MessageStreamer.handle_packets(
+                 stream_state,
+                 <<?B, 0xFFFFFFF0::32, 0, "s1", 0, 0::16>>
+               )
+    end
+
+    test "streams an unnamed Bind verbatim", %{stream_state: stream_state} do
+      bin = <<?B, 22::32, 0, 0, 0::16, 1::16, 6::32, "abcdef", 0::16>>
+
+      assert {[], [^bin], [?B]} = split_send(stream_state, bin, 6)
+
+      {first, second, forwarded} = split_send(stream_state, bin, 10)
+      assert first == [binary_part(bin, 0, 10)]
+      assert IO.iodata_to_binary([first, second]) == bin
+      assert forwarded == [?B]
+    end
+
+    test "rejects a Bind for an unknown statement once its names arrive", %{
+      stream_state: stream_state
+    } do
+      assert {:error, %Supavisor.Errors.PreparedStatementNotFoundError{name: "s1"}} =
+               MessageStreamer.handle_packets(stream_state, binary_part(@bind, 0, 12))
+    end
+
+    # Sizes don't include the null terminator.
+    test "rejects a name over 1024 bytes as soon as it arrives", %{stream_state: stream_state} do
+      name = fn size -> <<String.duplicate("n", size)::binary, 0>> end
+      parse = fn size -> message(?P, name.(size) <> <<"select 1", 0, 0::16>>) end
+      name_too_long = %Supavisor.Errors.NameTooLongError{limit: 1024}
+      too_large = &%Supavisor.Errors.MessageTooLargeError{tag: &1, limit: 1030}
+
+      # A Close or Describe only has room for a name, so it's rejected once its length is known.
+      for {bin, known_at, expected} <- [
+            {message(?B, <<0, name.(1025)::binary, 0::48>>), 5 + 1 + 1025, name_too_long},
+            {message(?B, <<name.(1025)::binary, 0, 0::48>>), 5 + 1025, name_too_long},
+            {parse.(1025), 5 + 1025, name_too_long},
+            {message(?C, <<?S, name.(1025)::binary>>), 5, too_large.(?C)},
+            {message(?D, <<?P, name.(1025)::binary>>), 5, too_large.(?D)}
+          ] do
+        for at <- [known_at, byte_size(bin)] do
+          assert {:error, ^expected} =
+                   error = MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, at))
+
+          assert_valid_error(error)
+        end
+
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(stream_state, binary_part(bin, 0, known_at - 1))
+      end
+
+      longest = [
+        parse.(1024),
+        message(?B, <<name.(1024)::binary, name.(1024)::binary, 0::48>>),
+        message(?D, <<?S, name.(1024)::binary>>),
+        message(?C, <<?S, name.(1024)::binary>>)
+      ]
+
+      assert {:ok, _, pkts} =
+               MessageStreamer.handle_packets(stream_state, IO.iodata_to_binary(longest))
+
+      assert length(pkts) == length(longest)
     end
 
     test "buffers a Parse, Describe and Close when only prepared statements are on", %{
@@ -762,6 +857,107 @@ defmodule Supavisor.Protocol.FrontendMessageHandlerTest do
 
       for bin <- [@named_parse, simple_query("SELECT 1")] do
         assert {[], [^bin], _} = split_send(stream_state, bin, 8)
+      end
+    end
+
+    test "rejects a Parse over 1MB before buffering it", %{stream_state: stream_state} do
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      leak_checking = stream_state |> all_off() |> with_leak_action(:log)
+
+      for {stream_state, start} <- [
+            {translating, <<"s1", 0>>},
+            {leak_checking, <<0, "select 1", 0>>}
+          ] do
+        assert {:error, %Supavisor.Errors.MessageTooLargeError{tag: ?P, limit: 1_000_000}} =
+                 error =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_001::32, start::binary>>
+                 )
+
+        assert_valid_error(error)
+
+        assert {:ok, _, []} =
+                 MessageStreamer.handle_packets(
+                   stream_state,
+                   <<?P, 1_000_000::32, start::binary>>
+                 )
+      end
+    end
+
+    test "streams an unnamed Parse, even over 1MB", %{stream_state: stream_state} do
+      unnamed = <<?P, 1_000_001::32, 0, "select 1", 0>>
+
+      translating =
+        stream_state |> all_off() |> MessageStreamer.update_state(&%{&1 | translate?: true})
+
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(translating, unnamed)
+      assert {:ok, _, [^unnamed]} = MessageStreamer.handle_packets(all_off(stream_state), unnamed)
+    end
+
+    test "streams a Parse with a query too large to check, even over 1MB", %{
+      stream_state: stream_state
+    } do
+      query = String.duplicate("x", 1025)
+      bin = <<?P, 1_000_001::32, "s1", 0, query::binary>>
+      leak_checking = stream_state |> all_off() |> with_leak_action(:error)
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _, [^bin]} = MessageStreamer.handle_packets(leak_checking, bin)
+        end)
+
+      assert log =~ "query larger than the 1024 byte limit"
+
+      # Buffered until it's known whether the query can be checked.
+      assert {:ok, _, []} =
+               MessageStreamer.handle_packets(leak_checking, binary_part(bin, 0, 1032))
+    end
+
+    # Otherwise the translated message would declare a length that doesn't match its content.
+    test "rejects malformed prepared statement messages", %{stream_state: stream_state} do
+      {:ok, stream_state, _} = MessageStreamer.handle_packets(stream_state, @named_parse)
+
+      for {tag, payloads} <- [
+            {?P, ["", "s1"]},
+            {?B, ["", "s1", <<0, "s1">>]},
+            {?C, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]},
+            {?D, ["", "S", <<?S, "s1">>, <<?S, "s1", 0, "junk">>, <<?X, 0>>]}
+          ],
+          payload <- payloads do
+        assert {:error, %Supavisor.Errors.MalformedMessageError{tag: ^tag}} =
+                 error = MessageStreamer.handle_packets(stream_state, message(tag, payload))
+
+        assert_valid_error(error)
+      end
+    end
+
+    test "streams a Query too large to be checked, with a warning", %{
+      stream_state: stream_state
+    } do
+      stream_state = all_off(stream_state)
+
+      for stream_state <- [
+            with_leak_action(stream_state, :error),
+            with_simple_query_prepare_check(stream_state)
+          ] do
+        bin = simple_query(padded_query("SELECT 1; --", 1025))
+
+        log =
+          capture_log(fn ->
+            {first, second, forwarded} = split_send(stream_state, bin, 5)
+            assert first == [binary_part(bin, 0, 5)]
+            assert IO.iodata_to_binary([first, second]) == bin
+            assert forwarded == [?Q]
+          end)
+
+        assert log =~ "query of 1025 bytes, larger than the 1024 byte limit"
+
+        # Small enough to be checked.
+        bin = simple_query(padded_query("SELECT 1; --", 1024))
+        assert {[], [^bin], [?Q]} = split_send(stream_state, bin, 5)
       end
     end
 

@@ -16,8 +16,12 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
   alias Supavisor.{
     ClientHandler.StartupParams,
     Errors.InvalidUserInfoError,
+    Errors.MalformedMessageError,
     Errors.StartupMessageError,
     Errors.MaxPreparedStatementsError,
+    Errors.MaxPreparedStatementsMemoryError,
+    Errors.MessageTooLargeError,
+    Errors.NameTooLongError,
     Errors.PreparedStatementNotFoundError,
     Errors.SessionLeakError,
     Errors.SimpleQueryNotSupportedError,
@@ -34,9 +38,13 @@ defmodule Supavisor.ClientHandler.ProtocolHelpers do
   @type packet_processing_result ::
           {:ok, MessageStreamer.stream_state(), [PreparedStatements.handled_pkt()] | binary()}
           | {:error, MaxPreparedStatementsError.t()}
+          | {:error, MaxPreparedStatementsMemoryError.t()}
           | {:error, SessionLeakError.t()}
           | {:error, SimpleQueryNotSupportedError.t()}
           | {:error, PreparedStatementNotFoundError.t()}
+          | {:error, MessageTooLargeError.t()}
+          | {:error, NameTooLongError.t()}
+          | {:error, MalformedMessageError.t()}
 
   ## Startup Packet Processing
 

@@ -49,6 +49,17 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
       assert <<?C, _len::32, ?S, "server_stmt", 0>> = result_bin
     end
 
+    test "handle_close_message passes a Close of the unnamed statement or a portal through", %{
+      client_statements: client_statements
+    } do
+      for payload <- [<<?S, 0>>, <<?P, 0>>, <<?P, "portal", 0>>] do
+        len = byte_size(payload) + 4
+
+        assert {:ok, ^client_statements, <<?C, ^len::32, ^payload::binary>>} =
+                 PreparedStatements.handle_close_message(client_statements, len, payload)
+      end
+    end
+
     test "handle_parse_message generates new server-side name", %{
       client_statements: client_statements
     } do
@@ -76,6 +87,25 @@ defmodule Supavisor.Protocol.PreparedStatements.PreparedStatementTest do
                result_bin
 
       assert prepared_statement.parse_pkt == result_bin
+    end
+
+    test "handle_parse_message stores a name that doesn't keep the read it came in alive", %{
+      client_statements: client_statements
+    } do
+      # Up to 64 bytes, the VM copies a slice by itself.
+      name = String.duplicate("a", 65)
+      payload = <<name::binary, 0, "select 1", 0, 0, 0>>
+      payload_size = byte_size(payload)
+
+      # Other messages in the same read
+      read = <<payload::binary, 0::size(100_000)-unit(8)>>
+      <<payload::binary-size(^payload_size), _rest::binary>> = read
+
+      {:ok, {_size, statements}, _result} =
+        PreparedStatements.handle_parse_message(client_statements, payload_size + 4, payload)
+
+      assert [^name = stored_name] = Map.keys(statements)
+      assert :binary.referenced_byte_size(stored_name) == byte_size(name)
     end
 
     test "bind message updates statement name" do
