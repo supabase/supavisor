@@ -944,7 +944,10 @@ defmodule Supavisor.ClientHandler do
     end
   end
 
-  defp cache_validated_password(%{tenant: tenant}, %Supavisor.Secrets.PasswordSecrets{} = secrets) do
+  defp cache_validated_password(
+         %{tenant: tenant, auth_context: %AuthMethods.Password.Context{}},
+         %Supavisor.Secrets.PasswordSecrets{} = secrets
+       ) do
     case Supavisor.ClientAuthentication.get_validation_secrets(tenant, secrets.user) do
       {:ok, %{password_secrets: nil} = validation} ->
         updated = %{validation | password_secrets: secrets}
