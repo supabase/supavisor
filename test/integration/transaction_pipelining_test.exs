@@ -762,6 +762,34 @@ defmodule Supavisor.Integration.TransactionPipeliningTest do
     assert_released(tenant)
   end
 
+  # The backend keeps the statement across clients, so without preparing it again even a client
+  # that connects after the schema change would fail.
+  @tag named_prepared_statements: true
+  test "prepares a statement again after a schema change alters its result", %{tenant: tenant} do
+    table = "pipelining_#{System.unique_integer([:positive])}"
+    select = [parse("stmt", "SELECT * FROM #{table}"), bind("", "stmt", []), execute(""), @sync]
+
+    run = fn msgs ->
+      sock = connect(tenant)
+      :ok = :gen_tcp.send(sock, msgs)
+      pkts = recv_rfqs(sock, 1)
+      :ok = :gen_tcp.close(sock)
+      assert_released(tenant)
+      pkts
+    end
+
+    assert error_codes(run.(query("CREATE TABLE #{table} AS SELECT 1 AS a"))) == []
+    on_exit(fn -> Supavisor.Repo.query!("DROP TABLE #{table}") end)
+    assert rows(run.(select)) == [["1"]]
+
+    assert error_codes(run.(query("ALTER TABLE #{table} ADD COLUMN b int DEFAULT 2"))) == []
+    assert error_codes(run.(select)) == ["0A000"]
+
+    pkts = run.(select)
+    assert error_codes(pkts) == []
+    assert rows(pkts) == [["1", "2"]]
+  end
+
   # Postgres doesn't create the statement, so its name is still free.
   @tag named_prepared_statements: true
   test "accepts a Parse for the name of one that failed in an aborted transaction", %{

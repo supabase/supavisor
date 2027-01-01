@@ -62,6 +62,10 @@ defmodule Supavisor.Protocol.BackendConnection do
   corrects it. A Parse failing with 42P05 (`duplicate_prepared_statement`) records the statement, and a Bind or Describe
   failing with 26000 forgets it.
 
+  A Bind or Describe failing with 0A000 means a schema change altered the columns the statement
+  returns. It would fail like that for every client until the backend is closed, so the next
+  write with prepared statement packets closes the statement first, and its Parse is sent again.
+
   ## Queries
 
   Each message of a Supavisor `query/3` is stored as an `{:internal_query, query_id}` request.
@@ -90,6 +94,7 @@ defmodule Supavisor.Protocol.BackendConnection do
     parked_write: nil,
     storage: nil,
     statements: nil,
+    stale_statements: [],
     fatal_error: nil,
     buffer: <<>>,
     streaming: nil,
@@ -116,6 +121,7 @@ defmodule Supavisor.Protocol.BackendConnection do
             parked_write: [write_tag()] | nil,
             storage: module(),
             statements: term(),
+            stale_statements: [PreparedStatements.statement_name()],
             fatal_error: map() | nil,
             buffer: binary(),
             streaming: {bytes_left :: non_neg_integer(), forward? :: boolean()} | nil,
@@ -166,6 +172,7 @@ defmodule Supavisor.Protocol.BackendConnection do
 
   @duplicate_pstatement "42P05"
   @undefined_pstatement "26000"
+  @feature_not_supported "0A000"
 
   defguardp is_answering(state) when state in [:idle, :in_transaction, :busy]
 
@@ -202,11 +209,17 @@ defmodule Supavisor.Protocol.BackendConnection do
   @spec send_parked_write(t(), [binary() | PreparedStatements.handled_pkt()]) ::
           {t(), iodata(), iodata(), non_neg_integer()}
   def send_parked_write(
-        backend(parked_write: tags, storage: storage, statements: statements) = backend,
+        backend(
+          parked_write: tags,
+          storage: storage,
+          statements: statements,
+          stale_statements: stale
+        ) = backend,
         pkts
       )
       when is_list(tags) do
     limit = PreparedStatements.backend_limit()
+    statements = Enum.reduce(stale, statements, &storage.delete(&2, &1))
 
     # Room is made before the packets are decided, so the write sends a Parse again for any
     # statement it needs that was evicted.
@@ -220,8 +233,9 @@ defmodule Supavisor.Protocol.BackendConnection do
     # their responses too.
     {plain_pkts, pkts} = Enum.split_while(pkts, &is_binary/1)
     {plain_tags, tags} = Enum.split_while(tags, &is_integer/1)
-    close_pkts = Enum.map(evicted, &PreparedStatements.build_close_pkt/1)
-    close_requests = Enum.map(evicted, &{@close, :skip, &1})
+    to_close = stale ++ evicted
+    close_pkts = Enum.map(to_close, &PreparedStatements.build_close_pkt/1)
+    close_requests = Enum.map(to_close, &{@close, :skip, &1})
 
     {to_send, prepared, statements} = prepare_pkts(pkts, statements, storage, [], [])
 
@@ -231,7 +245,7 @@ defmodule Supavisor.Protocol.BackendConnection do
 
     {backend, fake_responses} =
       backend
-      |> backend(parked_write: nil, statements: statements)
+      |> backend(parked_write: nil, statements: statements, stale_statements: [])
       |> add_requests(requests)
       |> pop_unanswered()
 
@@ -696,6 +710,14 @@ defmodule Supavisor.Protocol.BackendConnection do
        )
        when message in [@bind, @describe] and is_binary(name),
        do: backend(backend, statements: storage.delete(statements, name))
+
+  defp reconcile_statement(
+         backend(stale_statements: stale) = backend,
+         {message, _, name},
+         @feature_not_supported
+       )
+       when message in [@bind, @describe] and is_binary(name),
+       do: backend(backend, stale_statements: Enum.uniq([name | stale]))
 
   defp reconcile_statement(backend, _request, _code), do: backend
 end
