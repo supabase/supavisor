@@ -271,6 +271,33 @@ defmodule Supavisor.Integration.JustInTimeAccessTest do
     assert {:ok, %P.Result{}} = SingleConnection.query(pid2, "SELECT 1")
   end
 
+  test "jit token is rejected without jit=true on a pool created with jit", %{db_conf: db_conf} do
+    {tenant_id, ca_cert} = setup_tenant(db_conf)
+    token = "sbp_04fee3d26b63d9a3557c72a1b9902cbb8412c836"
+
+    assert {:ok, pid1} =
+             single_connection(db_conf, tenant_id, ca_cert, password: token, jit: true)
+
+    assert {:ok, %P.Result{}} = SingleConnection.query(pid1, "SELECT 1")
+
+    # SCRAM login: caches the validation secrets, without a cleartext password
+    assert {:ok, pid2} = single_connection(db_conf, tenant_id, ca_cert, ssl: false)
+    assert {:ok, %P.Result{}} = SingleConnection.query(pid2, "SELECT 1")
+
+    # This login must not add the token to the cached validation secrets
+    assert {:ok, pid3} =
+             single_connection(db_conf, tenant_id, ca_cert, password: token, jit: true)
+
+    assert {:ok, %P.Result{}} = SingleConnection.query(pid3, "SELECT 1")
+
+    # Without jit=true the JIT API isn't called, so the token must not be accepted
+    assert {:error, %Postgrex.Error{postgres: %{code: :invalid_password, pg_code: "28P01"}}} =
+             single_connection(db_conf, tenant_id, ca_cert, password: token)
+
+    assert {:ok, pid4} = single_connection(db_conf, tenant_id, ca_cert, [])
+    assert {:ok, %P.Result{}} = SingleConnection.query(pid4, "SELECT 1")
+  end
+
   test "invalid access token fails trying to join existing pool", %{db_conf: db_conf} do
     {tenant_id, ca_cert} = setup_tenant(db_conf)
 
