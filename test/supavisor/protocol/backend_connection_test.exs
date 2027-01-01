@@ -678,6 +678,41 @@ defmodule Supavisor.Protocol.BackendConnectionTest do
 
       assert IO.iodata_to_binary(to_backend) == "parse(s1)bind(s1)s"
     end
+
+    for {tag, name} <- [{?B, "Bind"}, {?D, "Describe"}] do
+      test "a #{name} failing because the statement's result changed prepares it again" do
+        use_s1 = if unquote(tag) == ?B, do: bind("s1"), else: describe("s1")
+
+        # Both fail before the statement can be prepared again.
+        {backend, _to_backend, [], 0} =
+          send_parked_write(
+            new(["s1", "s2"]),
+            [{:ps, unquote(tag)}, ?S, {:ps, unquote(tag)}, ?S],
+            [use_s1, "s", use_s1, "s"]
+          )
+
+        failed = error("0A000") <> z(?I) <> error("0A000") <> z(?I)
+        assert {backend, out, true} = BackendConnection.recv(backend, failed)
+        assert IO.iodata_to_binary(out) == failed
+
+        {backend, to_backend, [], 0} =
+          send_parked_write(backend, [{:ps, ?B}, {:ps, ?B}, ?S], [bind("s2"), bind("s1"), "s"])
+
+        assert IO.iodata_to_binary(to_backend) ==
+                 PreparedStatements.build_close_pkt("s1") <> "bind(s2)parse(s1)bind(s1)s"
+
+        responses =
+          close_complete() <> bind_complete() <> parse_complete() <> bind_complete() <> z(?I)
+
+        assert {backend, out, true} = BackendConnection.recv(backend, responses)
+        assert IO.iodata_to_binary(out) == bind_complete() <> bind_complete() <> z(?I)
+
+        {_backend, to_backend, [], 0} =
+          send_parked_write(backend, [{:ps, ?B}, ?S], [bind("s1"), "s"])
+
+        assert IO.iodata_to_binary(to_backend) == "bind(s1)s"
+      end
+    end
   end
 
   describe "queries run by Supavisor" do
