@@ -222,6 +222,7 @@ defmodule Supavisor.Manager do
       default_pool_size: default_pool_size,
       default_max_clients: default_max_clients,
       client_idle_timeout: client_idle_timeout,
+      client_idle_in_transaction_timeout: client_idle_in_transaction_timeout,
       sni_hostname: sni_hostname,
       feature_flags: feature_flags,
       server_reset_query: server_reset_query,
@@ -257,6 +258,7 @@ defmodule Supavisor.Manager do
       default_parameter_status: ps,
       max_clients: max_clients,
       idle_timeout: client_idle_timeout,
+      idle_in_transaction_timeout: client_idle_in_transaction_timeout,
       connection_params: connection_params,
       mode: mode,
       replica_type: replica_type,
@@ -347,6 +349,7 @@ defmodule Supavisor.Manager do
       log_level: state.log_level,
       tenant_feature_flags: state.tenant_feature_flags,
       server_reset_query: state.server_reset_query,
+      idle_in_transaction_timeout: state.idle_in_transaction_timeout,
       log_connections: state.log_connections
     }
 

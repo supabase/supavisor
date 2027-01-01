@@ -286,6 +286,13 @@ defmodule Supavisor.Protocol.BackendConnection do
   def synced?(backend(state: state, parked_write: parked_write, client_in_copy: client_in_copy)),
     do: state == :idle and parked_write == nil and not client_in_copy
 
+  @doc """
+  Returns whether the backend is idle inside a transaction.
+  """
+  @spec idle_in_transaction?(t()) :: boolean()
+  def idle_in_transaction?(backend(state: state, parked_write: parked_write)),
+    do: state == :in_transaction and parked_write == nil
+
   ## Client writes
 
   defp prepare_pkts([pkt | pkts], statements, storage, to_send, prepared) when is_binary(pkt),

@@ -225,6 +225,16 @@ defmodule Supavisor.Protocol.Server do
     }
   end
 
+  @spec idle_in_transaction_timeout :: map()
+  def idle_in_transaction_timeout do
+    %{
+      "S" => "FATAL",
+      "V" => "FATAL",
+      "C" => "25P03",
+      "M" => "terminating connection due to idle-in-transaction timeout"
+    }
+  end
+
   @spec cannot_connect_now :: map()
   def cannot_connect_now do
     %{

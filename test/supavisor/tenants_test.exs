@@ -119,6 +119,7 @@ defmodule Supavisor.TenantsTest do
       assert tenant.db_port == 42
       assert tenant.external_id == "dev_tenant"
       assert tenant.allow_list == ["71.209.249.38/32"]
+      assert tenant.client_idle_in_transaction_timeout == 0
       assert user.db_password == "some db_password"
       assert user.db_user == "some db_user"
       assert user.pool_size == 3

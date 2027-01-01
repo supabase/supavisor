@@ -338,6 +338,42 @@ defmodule Supavisor.Protocol.BackendConnectionTest do
     end
   end
 
+  describe "idle in transaction" do
+    test "a transaction block waiting on the client is idle in transaction" do
+      backend = run([client_write([?Q]), recv(command_complete("BEGIN") <> z(?T), false)])
+
+      assert BackendConnection.idle_in_transaction?(backend)
+    end
+
+    test "a failed transaction block waiting on the client is idle in transaction" do
+      backend = run([client_write([?Q]), recv(error("22012") <> z(?E), false)])
+
+      assert BackendConnection.idle_in_transaction?(backend)
+    end
+
+    test "a backend outside a transaction isn't idle in transaction" do
+      backend = run([client_write([?Q]), recv(command_complete("SELECT 1") <> z(?I), true)])
+
+      refute BackendConnection.idle_in_transaction?(backend)
+    end
+
+    test "a transaction block with a request still unanswered isn't idle" do
+      backend =
+        run([client_write([?Q]), recv(command_complete("BEGIN") <> z(?T), false)])
+        |> BackendConnection.client_write([?Q])
+
+      refute BackendConnection.idle_in_transaction?(backend)
+    end
+
+    test "a transaction block with a write parked isn't idle" do
+      backend =
+        run([client_write([?Q]), recv(command_complete("BEGIN") <> z(?T), false)])
+        |> BackendConnection.client_write([{:ps, ?B}, ?E, ?S])
+
+      refute BackendConnection.idle_in_transaction?(backend)
+    end
+  end
+
   describe "prepared statement writes" do
     test "a write is parked until its packets are decided" do
       backend = BackendConnection.client_write(new(), [{:ps, ?B}, ?E, ?S])
